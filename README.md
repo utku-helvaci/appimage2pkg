@@ -26,11 +26,27 @@ Requirements: `python`, `squashfs-tools`, `base-devel` (makepkg), `sudo`; for
 AUR repositories also `git` and `curl`. `namcap` and `desktop-file-utils` are
 used when present.
 
+As a pacman package (`appimage2pkgbuild-git`), built from the commits in this
+repository:
+
+```sh
+cd packaging && makepkg -si
+```
+
+makepkg writes the new version into the `pkgver=` line of the PKGBUILD as it
+builds; commit that change or discard it. To publish the package on the AUR,
+point `source` at the public git repository and fill in `url` and `license`.
+
+Or with make:
+
 ```sh
 make install                          # into ~/.local (command and Dolphin menu)
 sudo make install PREFIX=/usr/local   # or for all users
 make uninstall                        # same PREFIX as for install
 ```
+
+Use one or the other, so that the command and the Dolphin menu come from the
+same copy.
 
 ## Usage
 

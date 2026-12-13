@@ -1,0 +1,4 @@
+# Track only the PKGBUILD, not makepkg's clone, src/, pkg/ or built packages.
+*
+!.gitignore
+!PKGBUILD

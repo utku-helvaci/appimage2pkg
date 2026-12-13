@@ -1,0 +1,42 @@
+# Builds appimage2pkgbuild from the git repository this file is in, so only
+# committed changes end up in the package:
+#   cd packaging && makepkg -si
+
+pkgname=appimage2pkgbuild-git
+pkgver=1.0.0.r1.gce3ed23
+pkgrel=1
+pkgdesc='Package AppImages for pacman: install them system-wide or prepare AUR repositories'
+arch=('any')
+license=('LicenseRef-unknown')
+depends=('python' 'squashfs-tools')
+makedepends=('git')
+optdepends=('base-devel: build and install the packages (makepkg)'
+            'sudo: install the packages with pacman'
+            'git: create AUR repositories'
+            'namcap: check the PKGBUILDs of AUR repositories'
+            'desktop-file-utils: validate desktop entries'
+            'dolphin: right-click menu for AppImages'
+            'konsole: terminal window for the right-click menu')
+provides=("${pkgname%-git}")
+conflicts=("${pkgname%-git}")
+# startdir is this directory; its parent is the repository.
+source=("${pkgname}::git+file://${startdir%/*}")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "${pkgname}"
+  local version
+  version=$(sed -n "s/^__version__ = '\(.*\)'$/\1/p" appimage2pkgbuild)
+  printf '%s.r%s.g%s' "${version}" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+check() {
+  cd "${pkgname}"
+  make check
+}
+
+package() {
+  cd "${pkgname}"
+  make DESTDIR="${pkgdir}" PREFIX=/usr install
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname%-git}/README.md"
+}
