@@ -1,0 +1,1269 @@
+#!/usr/bin/python3
+"""Turn an AppImage into a pacman package.
+
+appimage2pkgbuild reads an AppImage without running it, extracts its desktop
+entry and icon, works out the version and writes a PKGBUILD that installs
+
+    /opt/appimages/<app>.AppImage
+    /usr/bin/<app>                        -> /opt/appimages/<app>.AppImage
+    /usr/share/applications/<id>.desktop  (Exec= and Icon= rewritten)
+    /usr/share/icons/hicolor/<size>/apps/<icon>.<ext>   (or /usr/share/pixmaps)
+
+It can then build and install that package, or lay it out as a git
+repository that is ready to push to the AUR.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import traceback
+import xml.etree.ElementTree as ET
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+
+__version__ = '1.0.0'
+PROG = 'appimage2pkgbuild'
+INSTALL_DIR = '/opt/appimages'
+AUR_REMOTE = 'ssh://aur@aur.archlinux.org/{}.git'
+USER_AGENT = f'{PROG}/{__version__}'
+UNKNOWN_LICENSE = 'LicenseRef-unknown'  # valid SPDX, unlike 'unknown'
+
+# ELF e_machine -> pacman architecture name.
+ELF_ARCH = {0x03: 'i686', 0x28: 'armv7h', 0x3E: 'x86_64', 0xB7: 'aarch64', 0xF3: 'riscv64'}
+# Square sizes that have an apps/ directory in the hicolor icon theme.
+HICOLOR_SIZES = {16, 22, 24, 32, 36, 48, 64, 72, 96, 128, 192, 256, 512}
+SCALABLE = 1 << 20  # "pixel size" of vector icons, so they beat any bitmap
+PRERELEASE = r'(?:alpha|beta|preview|pre|rc|dev)'
+VERSION_IN_NAME = re.compile(
+    rf'(?<![A-Za-z0-9])v?(\d+(?:\.\d+)+(?:[-_.~+]?{PRERELEASE}[-_.]?\d*)?)(?![A-Za-z0-9]|\.\d)', re.I)
+DATE_IN_NAME = re.compile(r'(?<![A-Za-z0-9])(20\d{6})(?![A-Za-z0-9])')
+
+INTERACTIVE = False  # set by main(): a person can answer questions on stdin
+
+
+# ------------------------------------------------------------------ output
+
+def _paint(code: str, text: str, stream=None) -> str:
+    stream = stream or sys.stdout
+    if stream.isatty() and 'NO_COLOR' not in os.environ and os.environ.get('TERM') != 'dumb':
+        return f'\033[{code}m{text}\033[0m'
+    return text
+
+
+def msg(text: str) -> None:
+    print(_paint('1;32', '==>') + ' ' + _paint('1', text), flush=True)
+
+
+def msg2(text: str) -> None:
+    print('  ' + _paint('1;34', '->') + ' ' + text, flush=True)
+
+
+def warn(text: str) -> None:
+    print(_paint('1;33', '==> WARNING:', sys.stderr) + ' ' + text, file=sys.stderr, flush=True)
+
+
+def error(text: str) -> None:
+    print(_paint('1;31', '==> ERROR:', sys.stderr) + ' ' + text, file=sys.stderr, flush=True)
+
+
+def ask(question: str, default: str = '') -> str:
+    if not INTERACTIVE:
+        return default
+    hint = f' [{default}]' if default else ''
+    try:
+        answer = input(_paint('1;34', '::') + f' {question}{hint}: ').strip()
+    except EOFError:
+        return default
+    return answer or default
+
+
+def confirm(question: str, default: bool = False) -> bool:
+    if not INTERACTIVE:
+        return default
+    try:
+        answer = input(_paint('1;34', '::') + f' {question} {"[Y/n]" if default else "[y/N]"} ')
+    except EOFError:
+        return default
+    answer = answer.strip().lower()
+    return default if not answer else answer in ('y', 'yes')
+
+
+class Fatal(Exception):
+    """An error that stops the processing of one AppImage."""
+
+
+def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
+    cmd = [str(c) for c in cmd]
+    kwargs.setdefault('check', True)
+    try:
+        return subprocess.run(cmd, **kwargs)
+    except FileNotFoundError:
+        raise Fatal(f'{cmd[0]} is not installed') from None
+    except subprocess.CalledProcessError as e:
+        detail = (e.stderr or '').strip() if isinstance(e.stderr, str) else ''
+        raise Fatal(f'"{shlex.join(cmd)}" failed with exit code {e.returncode}'
+                    + (f':\n{detail}' if detail else '')) from None
+
+
+def output(cmd: list, **kwargs) -> str:
+    return run(cmd, capture_output=True, text=True, **kwargs).stdout
+
+
+# ------------------------------------------------------------- ELF header
+
+@dataclass
+class ElfInfo:
+    machine: int
+    arch: str | None
+    appimage_type: int | None   # 1 or 2 from the "AI\x0N" magic, None if absent
+    static: bool                # no PT_INTERP: the static type2-runtime
+    payload_offset: int
+    payload_format: str | None  # 'squashfs', 'dwarfs' or None
+    update_info: str
+
+
+def read_elf(path: Path) -> ElfInfo:
+    try:
+        with open(path, 'rb') as f:
+            return _read_elf(f)
+    except struct.error:
+        raise Fatal(f'{path.name}: truncated or malformed ELF file') from None
+    except OSError as e:
+        raise Fatal(f'cannot read {path}: {e.strerror}') from None
+
+
+def _read_elf(f) -> ElfInfo:
+    hdr = f.read(64)
+    if len(hdr) < 52 or hdr[:4] != b'\x7fELF':
+        raise Fatal('this is not an ELF executable, so it is not an AppImage')
+    order = '<' if hdr[5] == 1 else '>'
+    if hdr[4] == 2:
+        phoff, shoff = struct.unpack_from(order + 'QQ', hdr, 0x20)
+        phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from(order + '5H', hdr, 0x36)
+        shdr = order + 'IIQQQQ'
+    elif hdr[4] == 1:
+        phoff, shoff = struct.unpack_from(order + 'II', hdr, 0x1C)
+        phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from(order + '5H', hdr, 0x2A)
+        shdr = order + 'IIIIII'
+    else:
+        raise Fatal('unknown ELF class')
+    (machine,) = struct.unpack_from(order + 'H', hdr, 0x12)
+
+    static = True
+    for i in range(phnum):
+        f.seek(phoff + i * phentsize)
+        if struct.unpack(order + 'I', f.read(4))[0] == 3:  # PT_INTERP
+            static = False
+
+    sections = []  # (name offset, type, file offset, size)
+    for i in range(shnum):
+        f.seek(shoff + i * shentsize)
+        name, stype, _flags, _addr, offset, size = struct.unpack(shdr, f.read(struct.calcsize(shdr)))
+        sections.append((name, stype, offset, size))
+    names = [''] * shnum
+    if 0 < shstrndx < shnum:
+        f.seek(sections[shstrndx][2])
+        table = f.read(min(sections[shstrndx][3], 1 << 20))
+        for i, (name, *_) in enumerate(sections):
+            names[i] = table[name:].split(b'\0', 1)[0].decode('ascii', 'replace')
+    update_info = ''
+    for name, (_, _, offset, size) in zip(names, sections):
+        if name == '.upd_info' and size:
+            f.seek(offset)
+            update_info = f.read(min(size, 4096)).split(b'\0', 1)[0].decode('utf-8', 'replace').strip()
+
+    # The file system image starts where the ELF file ends, which is what the
+    # AppImage runtime itself computes.
+    end_of_table = shoff + shentsize * shnum
+    end_of_data = max((o + s for _, t, o, s in sections if t != 8), default=0)  # 8: SHT_NOBITS
+    payload_format, payload_offset = None, end_of_table
+    for candidate in dict.fromkeys((max(end_of_table, end_of_data), end_of_table)):
+        f.seek(candidate)
+        magic = f.read(6)
+        fmt = 'squashfs' if magic[:4] == b'hsqs' else 'dwarfs' if magic == b'DWARFS' else None
+        if fmt:
+            payload_format, payload_offset = fmt, candidate
+            break
+    appimage_type = hdr[10] if hdr[8:10] == b'AI' else None
+    return ElfInfo(machine, ELF_ARCH.get(machine), appimage_type, static,
+                   payload_offset, payload_format, update_info)
+
+
+# --------------------------------------------------------- embedded files
+
+class Payload:
+    """The file system inside an AppImage, listed once and extracted on demand.
+
+    A squashfs payload is read with unsquashfs at the payload offset, so the
+    AppImage is never executed. Anything else (DwarFS, type 1 ISO images) is
+    extracted by the AppImage's own runtime with --appimage-extract.
+    """
+
+    _LS = re.compile(r'^(\S)\S{9}\s+\S+\s+(?:\d+|\d+,\s*\d+)\s+\S+\s+\S+\s(.*)$')
+
+    def __init__(self, appimage: Path, elf: ElfInfo, workdir: Path):
+        self.appimage = appimage
+        self.offset = elf.payload_offset
+        self.root = workdir / 'root'
+        self.entries: dict[str, tuple[str, str | None]] = {}  # path -> (kind, link target)
+        if elf.payload_format == 'squashfs' and shutil.which('unsquashfs'):
+            self.extracted = False
+            self._list_squashfs()
+        else:
+            self.extracted = True
+            self._extract_with_runtime(workdir)
+
+    def _list_squashfs(self) -> None:
+        proc = subprocess.run(['unsquashfs', '-o', str(self.offset), '-lls', str(self.appimage)],
+                              capture_output=True)
+        if proc.returncode != 0:
+            raise Fatal('unsquashfs cannot read the AppImage: '
+                        + proc.stderr.decode(errors='replace').strip())
+        prefix = 'squashfs-root/'
+        for line in proc.stdout.decode('utf-8', 'surrogateescape').splitlines():
+            m = self._LS.match(line)
+            if not m:
+                continue
+            kind, path = m.groups()
+            target = None
+            if kind == 'l' and ' -> ' in path:
+                path, target = path.split(' -> ', 1)
+            if path.startswith(prefix):
+                self.entries[path[len(prefix):]] = (kind, target)
+
+    def _extract_with_runtime(self, workdir: Path) -> None:
+        warn('the payload is not squashfs (or unsquashfs is missing), so the AppImage '
+             'is run with --appimage-extract to unpack it')
+        exe = self.appimage
+        if not os.access(exe, os.X_OK):
+            exe = workdir / 'appimage'
+            shutil.copyfile(self.appimage, exe)
+            exe.chmod(0o700)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('APPIMAGE', 'APPDIR'))}
+        proc = subprocess.run([str(exe), '--appimage-extract'], cwd=workdir, env=env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        unpacked = workdir / 'squashfs-root'
+        if proc.returncode != 0 or not unpacked.is_dir():
+            raise Fatal('--appimage-extract failed: ' + proc.stderr.decode(errors='replace').strip()[-500:])
+        unpacked.rename(self.root)
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            for name in dirnames + filenames:
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, self.root).replace(os.sep, '/')
+                if os.path.islink(full):
+                    self.entries[rel] = ('l', os.readlink(full))
+                elif os.path.isdir(full):
+                    self.entries[rel] = ('d', None)
+                elif os.path.isfile(full):
+                    self.entries[rel] = ('-', None)
+
+    def resolve(self, path: str) -> str | None:
+        """Follow symlinks inside the image; return the path of a regular file, or None.
+
+        Absolute link targets are taken relative to the image root, never the
+        host system, and '..' cannot climb above the root.
+        """
+        done: list[str] = []
+        todo = [p for p in path.split('/') if p]
+        hops = 0
+        while todo:
+            part = todo.pop(0)
+            if part == '.':
+                continue
+            if part == '..':
+                if done:
+                    done.pop()
+                continue
+            entry = self.entries.get('/'.join(done + [part]))
+            if entry is None:
+                return None
+            kind, target = entry
+            if kind == 'l':
+                hops += 1
+                if hops > 32 or not target:
+                    return None
+                if target.startswith('/'):
+                    done = []
+                todo = [p for p in target.split('/') if p] + todo
+            else:
+                done.append(part)
+        result = '/'.join(done)
+        return result if self.entries.get(result, ('',))[0] == '-' else None
+
+    def read(self, path: str, limit: int = 32 << 20) -> bytes | None:
+        real = self.resolve(path)
+        if real is None:
+            return None
+        host = self.root / real
+        if not self.extracted and not host.exists():
+            subprocess.run(['unsquashfs', '-q', '-n', '-f', '-no-xattrs', '-no-wildcards',
+                            '-o', str(self.offset), '-d', str(self.root), str(self.appimage), real],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if host.is_symlink() or not host.is_file() or host.stat().st_size > limit:
+            return None
+        return host.read_bytes()
+
+    def children(self, directory: str) -> list[str]:
+        prefix = directory.strip('/') + '/' if directory.strip('/') else ''
+        return sorted(p for p in self.entries if p.startswith(prefix) and '/' not in p[len(prefix):])
+
+
+# ---------------------------------------------------------- desktop entry
+
+class DesktopFile:
+    """Minimal line-preserving editor for freedesktop .desktop files."""
+
+    _GROUP = re.compile(r'^\[(.+)\]$')
+    _KEY = re.compile(r'^([A-Za-z0-9-]+(?:\[[^\]]*\])?)\s*=\s*(.*)$')
+
+    def __init__(self, text: str):
+        self.lines = text.lstrip('﻿').replace('\r\n', '\n').split('\n')
+        while self.lines and not self.lines[-1].strip():
+            self.lines.pop()
+
+    def _spans(self) -> list[tuple[str, int, int]]:
+        spans, group, start = [], None, 0
+        for i, line in enumerate(self.lines):
+            m = self._GROUP.match(line.strip())
+            if m:
+                if group is not None:
+                    spans.append((group, start, i))
+                group, start = m.group(1), i
+        if group is not None:
+            spans.append((group, start, len(self.lines)))
+        return spans
+
+    def groups(self) -> list[str]:
+        return [g for g, _, _ in self._spans()]
+
+    def get(self, group: str, key: str) -> str | None:
+        for g, start, end in self._spans():
+            if g == group:
+                for line in self.lines[start + 1:end]:
+                    m = self._KEY.match(line.strip())
+                    if m and m.group(1) == key:
+                        return m.group(2).strip()
+        return None
+
+    def set(self, group: str, key: str, value: str) -> None:
+        for g, start, end in self._spans():
+            if g != group:
+                continue
+            for i in range(start + 1, end):
+                m = self._KEY.match(self.lines[i].strip())
+                if m and m.group(1) == key:
+                    self.lines[i] = f'{key}={value}'
+                    return
+            pos = end
+            while pos > start + 1 and not self.lines[pos - 1].strip():
+                pos -= 1
+            self.lines.insert(pos, f'{key}={value}')
+            return
+        raise KeyError(group)
+
+    def remove_keys(self, predicate) -> None:
+        self.lines = [line for line in self.lines
+                      if not ((m := self._KEY.match(line.strip())) and predicate(m.group(1)))]
+
+    def text(self) -> str:
+        return '\n'.join(self.lines) + '\n'
+
+
+def _exec_spans(value: str) -> list[tuple[int, int]]:
+    """Start/end offsets of the arguments of a desktop entry Exec= value."""
+    spans, i, n = [], 0, len(value)
+    while i < n:
+        while i < n and value[i] in ' \t':
+            i += 1
+        if i >= n:
+            break
+        start = i
+        if value[i] == '"':
+            i += 1
+            while i < n and value[i] != '"':
+                i += 2 if value[i] == '\\' else 1
+            i += 1
+        else:
+            while i < n and value[i] not in ' \t':
+                i += 1
+        spans.append((start, min(i, n)))
+    return spans
+
+
+def replace_exec_command(value: str, command: str) -> str:
+    """Swap the program in an Exec= value for `command`, keeping its arguments."""
+    spans = _exec_spans(value)
+    words = [value[s:e] for s, e in spans]
+    index = 0
+    if words and words[0] == 'env':
+        index = 1
+        while index < len(words) and re.match(r'[A-Za-z_][A-Za-z0-9_]*=', words[index]):
+            index += 1
+    if index >= len(spans):
+        return f'{value} {command}'.strip()
+    start, end = spans[index]
+    return value[:start] + command + value[end:]
+
+
+def rewrite_desktop_entry(entry: DesktopFile, command: str, icon: str | None) -> None:
+    main = 'Desktop Entry'
+    # DBusActivatable needs a D-Bus service file, which the package does not ship.
+    entry.remove_keys(lambda key: key.startswith('X-AppImage-') or key == 'DBusActivatable')
+    for group in entry.groups():
+        if group == main or group.startswith('Desktop Action '):
+            value = entry.get(group, 'Exec')
+            if value:
+                entry.set(group, 'Exec', replace_exec_command(value, command))
+            elif group == main:
+                entry.set(group, 'Exec', f'{command} %F')
+    if entry.get(main, 'TryExec') is not None:
+        entry.set(main, 'TryExec', command)
+    if icon:
+        entry.set(main, 'Icon', icon)
+
+
+# --------------------------------------------------------------- AppStream
+
+@dataclass
+class AppStream:
+    name: str = ''
+    summary: str = ''
+    license: str = ''
+    homepage: str = ''
+    version: str = ''
+
+
+def parse_appstream(data: bytes) -> AppStream:
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return AppStream()
+    lang = '{http://www.w3.org/XML/1998/namespace}lang'
+
+    def text(tag: str) -> str:
+        for el in root.findall(tag):
+            if not el.get(lang):
+                return ' '.join((el.text or '').split())
+        return ''
+
+    info = AppStream(name=text('name'), summary=text('summary'), license=text('project_license'))
+    for el in root.findall('url'):
+        if el.get('type') == 'homepage' and el.text and re.fullmatch(r'https?://\S+', el.text.strip()):
+            info.homepage = el.text.strip()
+            break
+    releases = [r for r in root.findall('releases/release') if r.get('version')]
+    if releases:
+        # The spec says newest first, but not every file follows it.
+        dated = [r for r in releases if r.get('date') or r.get('timestamp', '').isdigit()]
+        if dated:
+            def when(r):
+                ts = r.get('timestamp', '')
+                return ts.zfill(12) if ts.isdigit() else r.get('date', '')
+            info.version = max(dated, key=when).get('version', '')
+        else:
+            info.version = releases[0].get('version', '')
+    return info
+
+
+# ------------------------------------------------------------ the package
+
+@dataclass
+class Package:
+    appname: str
+    pkgname: str
+    version: str
+    version_source: str
+    pkgver: str
+    pkgrel: str
+    pkgdesc: str
+    arch: str
+    url: str = ''
+    license: str = UNKNOWN_LICENSE
+    depends: list[str] = field(default_factory=list)
+    desktop_id: str = ''
+    desktop: str = ''
+    icon_name: str = ''
+    icon_ext: str = ''
+    icon_data: bytes = b''
+    icon_dir: str = ''
+    source_url: str = ''
+    maintainers: list[str] = field(default_factory=list)
+
+    @property
+    def icon_file(self) -> str:
+        return f'{self.icon_name}.{self.icon_ext}' if self.icon_data else ''
+
+    @property
+    def appimage_file(self) -> str:
+        return f'{self.appname}-{self.pkgver}.AppImage'
+
+
+def clean_name(text: str) -> str:
+    name = re.sub(r'\s+', '-', text.strip().lower())
+    name = re.sub(r'[^a-z0-9@._+-]', '', name)
+    return name.lstrip('.-')
+
+
+def strip_appimage_ext(filename: str) -> str:
+    return re.sub(r'\.appimage$', '', filename, flags=re.I)
+
+
+def guess_appname(desktop_id: str | None, entry: DesktopFile | None, filename: str) -> str:
+    base = (desktop_id or '').removesuffix('.desktop')
+    if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_+-]*', base):  # plain name, not reverse DNS
+        return clean_name(base)
+    name = clean_name(entry.get('Desktop Entry', 'Name') or '') if entry else ''
+    if name:
+        return name
+    if '.' in base and clean_name(base.rsplit('.', 1)[1]):
+        return clean_name(base.rsplit('.', 1)[1])
+    stem = strip_appimage_ext(filename)
+    m = VERSION_IN_NAME.search(stem) or DATE_IN_NAME.search(stem)
+    if m:
+        stem = stem[:m.start()]
+    return clean_name(stem.rstrip('-_. '))
+
+
+def version_from_filename(filename: str) -> str | None:
+    stem = strip_appimage_ext(filename)
+    m = VERSION_IN_NAME.search(stem) or DATE_IN_NAME.search(stem)
+    return m.group(1) if m else None
+
+
+def sanitize_pkgver(version: str) -> str:
+    """Make a version string valid for pacman, keeping the ordering right.
+
+    The separator in front of a pre-release tag is dropped because vercmp only
+    sorts "1.2rc1" before "1.2": "1.2_rc1" or "1.2.rc1" would sort after it.
+    """
+    v = re.sub(r'^[vV](?=\d)', '', version.strip())
+    v = re.sub(rf'[-_.~+]+(?={PRERELEASE})', '', v, flags=re.I)
+    v = re.sub(r'[^A-Za-z0-9._+]+', '.', v)
+    return re.sub(r'\.{2,}', '.', v).strip('.')
+
+
+def detect_version(cli: str | None, entry: DesktopFile, filename: str,
+                   appstream: AppStream) -> tuple[str, str]:
+    candidates = (
+        (entry.get('Desktop Entry', 'X-AppImage-Version'), 'X-AppImage-Version in the desktop entry'),
+        (version_from_filename(filename), 'the file name'),
+        (appstream.version, 'the AppStream metadata'),
+    )
+    if cli:
+        return re.sub(r'^[vV](?=\d)', '', cli.strip()), 'the command line'
+    for value, source in candidates:
+        if value and re.fullmatch(r'[vV]?\d[\w.+~-]*', value.strip()):
+            return re.sub(r'^[vV](?=\d)', '', value.strip()), source
+    answer = ask('Could not detect the version of this AppImage. Version')
+    if answer:
+        return re.sub(r'^[vV](?=\d)', '', answer), 'your answer'
+    raise Fatal('could not detect the version; pass it with --pkgver')
+
+
+@dataclass
+class Icon:
+    path: str
+    ext: str
+    width: int
+    height: int
+    data: bytes
+    named: bool  # the file name matches the desktop entry's Icon= key
+
+
+def sniff_image(data: bytes) -> tuple[str, int, int] | None:
+    if data[:8] == b'\x89PNG\r\n\x1a\n' and len(data) >= 24:
+        width, height = struct.unpack('>II', data[16:24])
+        return 'png', width, height
+    if data[:2] == b'\x1f\x8b':
+        try:
+            head = zlib.decompressobj(31).decompress(data, 65536)
+        except zlib.error:
+            return None
+        return ('svgz', SCALABLE, SCALABLE) if b'<svg' in head else None
+    head = data[:65536].lstrip(b'\xef\xbb\xbf \t\r\n')
+    if head.startswith(b'/* XPM */'):
+        m = re.search(rb'"\s*(\d+)\s+(\d+)\s+\d+\s+\d+', head)
+        return ('xpm', int(m[1]), int(m[2])) if m else ('xpm', 0, 0)
+    if head.startswith(b'<') and b'<svg' in head:
+        return 'svg', SCALABLE, SCALABLE
+    return None
+
+
+def find_icon(payload: Payload, name: str) -> Icon | None:
+    """Pick the best icon: vector first, otherwise the biggest bitmap."""
+    candidates = []
+    for path in list(payload.entries):
+        parts = path.split('/')
+        stem, dot, ext = parts[-1].rpartition('.')
+        if path == '.DirIcon':
+            named = PurePosixPath(payload.resolve(path) or '').stem == name
+        elif dot and stem == name and ext.lower() in ('png', 'svg', 'svgz', 'xpm') and (
+                len(parts) == 1
+                or (path.startswith('usr/share/icons/hicolor/') and parts[-2] == 'apps')
+                or path.startswith('usr/share/pixmaps/')):
+            named = True
+        else:
+            continue
+        data = payload.read(path, limit=8 << 20)
+        kind = sniff_image(data) if data else None
+        if kind:
+            candidates.append(Icon(path, kind[0], kind[1], kind[2], data, named))
+    if not candidates:
+        return None
+
+    def score(icon: Icon):
+        size = min(icon.width, icon.height) - (1 if icon.ext == 'xpm' else 0)
+        return size, icon.named, icon.path.startswith('usr/share/icons/')
+    return max(candidates, key=score)
+
+
+def icon_install_dir(icon: Icon) -> str:
+    if icon.ext in ('svg', 'svgz'):
+        return 'usr/share/icons/hicolor/scalable/apps'
+    if icon.ext == 'png' and icon.width == icon.height and icon.width in HICOLOR_SIZES:
+        return f'usr/share/icons/hicolor/{icon.width}x{icon.width}/apps'
+    return 'usr/share/pixmaps'
+
+
+def homepage_from_url(url: str) -> str:
+    m = re.match(r'(https://(?:github\.com|codeberg\.org|gitea\.com)/[^/]+/[^/]+)/', url)
+    if m:
+        return m[1]
+    m = re.match(r'(https://gitlab\.[^/]+/.+?)/-/', url)
+    return m[1] if m else ''
+
+
+def homepage_from_update_info(info: str) -> str:
+    parts = info.split('|')
+    if parts[0] == 'gh-releases-zsync' and len(parts) >= 3:
+        return f'https://github.com/{parts[1]}/{parts[2]}'
+    return ''
+
+
+def collect_metadata(appimage: Path, elf: ElfInfo, payload: Payload, opts) -> Package:
+    main = 'Desktop Entry'
+    desktop_id, entry = None, None
+    candidates = [p for p in payload.children('') if p.endswith('.desktop')] \
+        or [p for p in payload.children('usr/share/applications') if p.endswith('.desktop')]
+    if len(candidates) > 1:
+        warn(f'the AppImage contains several desktop entries, using {candidates[0]}')
+    for path in candidates:
+        data = payload.read(path, limit=1 << 20)
+        if data is None:
+            continue
+        parsed = DesktopFile(data.decode('utf-8', 'replace'))
+        if main in parsed.groups():
+            real = payload.resolve(path) or path
+            # Keep the name the app was built with: Wayland compositors match
+            # windows to their desktop entry by this name.
+            desktop_id = PurePosixPath(real if real.startswith('usr/share/applications/') else path).name
+            entry = parsed
+            break
+
+    appstream = AppStream()
+    metainfo = [p for d in ('usr/share/metainfo', 'usr/share/appdata')
+                for p in payload.children(d) if p.endswith('.xml')]
+    if metainfo:
+        stem = (desktop_id or '').removesuffix('.desktop')
+        metainfo.sort(key=lambda p: (not stem or stem not in p, p))
+        data = payload.read(metainfo[0], limit=4 << 20)
+        appstream = parse_appstream(data) if data else AppStream()
+
+    appname = clean_name(opts.name) if opts.name else guess_appname(desktop_id, entry, appimage.name)
+    pkgname = clean_name(opts.pkgname) if opts.pkgname else f'{appname}-appimage'
+    for label, value in (('application name', appname), ('package name', pkgname)):
+        if not re.fullmatch(r'[a-z0-9@_+][a-z0-9@._+-]*', value or ''):
+            raise Fatal(f'could not work out a valid {label} ({value!r}); '
+                        f'pass --{"name" if label.startswith("app") else "pkgname"}')
+
+    if entry is None:
+        warn('the AppImage has no desktop entry, writing a minimal one')
+        desktop_id = f'{appname}.desktop'
+        entry = DesktopFile(f'[Desktop Entry]\nType=Application\nName={appstream.name or appname}\n'
+                            f'Icon={appname}\nCategories=Utility;\n')
+    desktop_id = re.sub(r'[^A-Za-z0-9._@+-]', '-', desktop_id)
+
+    version, version_source = detect_version(opts.pkgver, entry, appimage.name, appstream)
+    pkgver = sanitize_pkgver(version)
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+]*', pkgver):
+        raise Fatal(f'cannot turn the version {version!r} into a valid pkgver; pass --pkgver')
+
+    icon_key = entry.get(main, 'Icon') or ''
+    icon_name = re.sub(r'\.(png|svgz?|xpm)$', '', PurePosixPath(icon_key).name, flags=re.I)
+    icon_name = re.sub(r'[^A-Za-z0-9._@+-]', '-', icon_name) or appname
+    icon = find_icon(payload, icon_name)
+    if icon and not icon.named:
+        # Only .DirIcon was found: name it after the app, so it cannot clash
+        # with a themed icon of the same name.
+        icon_name = appname
+    rewrite_desktop_entry(entry, f'/usr/bin/{appname}', icon_name if icon else None)
+
+    summary = (opts.desc or appstream.summary or entry.get(main, 'Comment')
+               or entry.get(main, 'GenericName') or entry.get(main, 'Name') or appname)
+    summary = ' '.join(summary.split()).rstrip('.')
+    depends = ['fuse3' if elf.static else 'fuse2']
+    icon_dir = icon_install_dir(icon) if icon else ''
+    if icon_dir.startswith('usr/share/icons/hicolor/'):
+        depends.append('hicolor-icon-theme')
+
+    return Package(
+        appname=appname, pkgname=pkgname, version=version, version_source=version_source,
+        pkgver=pkgver, pkgrel=opts.pkgrel, pkgdesc=f'{summary} (AppImage)', arch=elf.arch,
+        url=opts.homepage or appstream.homepage or homepage_from_update_info(elf.update_info),
+        license=opts.license or appstream.license or UNKNOWN_LICENSE, depends=depends,
+        desktop_id=desktop_id, desktop=entry.text(),
+        icon_name=icon_name if icon else '', icon_ext=icon.ext if icon else '',
+        icon_data=icon.data if icon else b'', icon_dir=icon_dir)
+
+
+# ---------------------------------------------------------------- PKGBUILD
+
+def sq(text: str) -> str:
+    """Quote for bash, single quotes."""
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def dq_escape(text: str) -> str:
+    """Escape for the inside of bash double quotes."""
+    return re.sub(r'([\\"$`])', r'\\\1', text)
+
+
+def bash_array(name: str, items: list[str]) -> str:
+    return f'{name}=(' + ('\n' + ' ' * (len(name) + 2)).join(items) + ')'
+
+
+def appimage_source(pkg: Package) -> str:
+    if not pkg.source_url:
+        return '"${_appimage}"'
+    url = dq_escape(pkg.source_url)
+    if pkg.version == pkg.pkgver:
+        # Use ${pkgver} in the URL so a version bump only touches pkgver.
+        pattern = r'(?<![0-9.])' + re.escape(pkg.version) + r'(?![0-9]|\.[0-9])'
+        url = re.sub(pattern, lambda _: '${pkgver}', url)
+    # The package has a single arch, so this is the same URL; namcap asks for it.
+    url = re.sub(r'\b' + re.escape(pkg.arch) + r'\b', lambda _: '${CARCH}', url)
+    return f'"${{_appimage}}::{url}"'
+
+
+def one_line(text: str) -> str:
+    """Keep untrusted text (file names, git config) from breaking out of a comment."""
+    return re.sub(r'[\x00-\x1f\x7f]', '?', text)
+
+
+def render_pkgbuild(pkg: Package, sums: list[str], appimage_name: str) -> str:
+    out = []
+    if pkg.source_url:
+        out += [one_line(m) for m in pkg.maintainers] or ['# Maintainer: Your Name <your at email dot com>']
+    else:
+        out.append(f'# Generated by {PROG} {__version__} from {one_line(appimage_name)}')
+    out += ['',
+            f'_appname={pkg.appname}',
+            f'pkgname={pkg.pkgname}',
+            f'pkgver={pkg.pkgver}',
+            f'pkgrel={pkg.pkgrel}',
+            f'pkgdesc="{dq_escape(pkg.pkgdesc)}"',
+            f"arch=('{pkg.arch}')"]
+    if pkg.url:
+        out.append(f'url="{dq_escape(pkg.url)}"')
+    out.append(f'license=({sq(pkg.license)})')
+    out.append('depends=(' + ' '.join(sq(d) for d in pkg.depends) + ')')
+    if pkg.pkgname != pkg.appname:
+        out += ['provides=("${_appname}=${pkgver}")', 'conflicts=("${_appname}")']
+    # Stripping would cut the file system image off the end of the AppImage.
+    out.append("options=('!strip' '!debug')")
+    out.append('_appimage="${_appname}-${pkgver}.AppImage"')
+    sources = [appimage_source(pkg), sq(pkg.desktop_id)]
+    if pkg.icon_file:
+        sources.append(sq(pkg.icon_file))
+    out.append(bash_array('source', sources))
+    out.append('noextract=("${_appimage}")')
+    out.append(bash_array('sha256sums', [sq(s) for s in sums]))
+    out += ['',
+            'package() {',
+            f'  install -Dm755 "${{_appimage}}" "${{pkgdir}}{INSTALL_DIR}/${{_appname}}.AppImage"',
+            '  install -dm755 "${pkgdir}/usr/bin"',
+            f'  ln -s "{INSTALL_DIR}/${{_appname}}.AppImage" "${{pkgdir}}/usr/bin/${{_appname}}"',
+            f'  install -Dm644 {sq(pkg.desktop_id)} '
+            f'"${{pkgdir}}/usr/share/applications/{pkg.desktop_id}"']
+    if pkg.icon_file:
+        out.append(f'  install -Dm644 {sq(pkg.icon_file)} "${{pkgdir}}/{pkg.icon_dir}/{pkg.icon_file}"')
+    out.append('}')
+    return '\n'.join(out) + '\n'
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def link_or_copy(src: Path, dest: Path) -> None:
+    if dest.exists() or dest.is_symlink():
+        try:
+            if dest.samefile(src):
+                return
+        except OSError:
+            pass
+        dest.unlink()
+    try:
+        os.link(src, dest)  # instant and takes no space when on the same file system
+    except OSError:
+        shutil.copy2(src, dest)
+
+
+def write_package_files(outdir: Path, pkg: Package, appimage: Path) -> list[str]:
+    """Write the sources next to the PKGBUILD; return their sha256 sums in source order."""
+    if pkg.source_url:  # AUR: the AppImage is downloaded from the URL
+        sums = [sha256_file(appimage)]
+    else:
+        link_or_copy(appimage, outdir / pkg.appimage_file)
+        sums = [sha256_file(outdir / pkg.appimage_file)]
+    desktop = pkg.desktop.encode()
+    (outdir / pkg.desktop_id).write_bytes(desktop)
+    sums.append(hashlib.sha256(desktop).hexdigest())
+    if pkg.icon_file:
+        (outdir / pkg.icon_file).write_bytes(pkg.icon_data)
+        sums.append(hashlib.sha256(pkg.icon_data).hexdigest())
+    return sums
+
+
+def validate_desktop_file(path: Path) -> None:
+    if not shutil.which('desktop-file-validate'):
+        return
+    proc = subprocess.run(['desktop-file-validate', str(path)], capture_output=True, text=True)
+    for line in (proc.stdout + proc.stderr).splitlines():
+        msg2('desktop-file-validate: ' + line.removeprefix(f'{path}: '))
+
+
+# --------------------------------------------------------------------- AUR
+
+def url_status(url: str) -> tuple[int | None, int | None, str]:
+    """HTTP status and Content-Length of the final response, following redirects."""
+    proc = subprocess.run(['curl', '-sSIL', '--max-time', '30', '-A', USER_AGENT, url],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        return None, None, proc.stderr.strip()
+    status = length = None
+    for line in proc.stdout.splitlines():
+        if line.startswith('HTTP/'):
+            fields = line.split()
+            status = int(fields[1]) if len(fields) > 1 and fields[1].isdigit() else None
+            length = None
+        elif line.lower().startswith('content-length:'):
+            value = line.split(':', 1)[1].strip()
+            length = int(value) if value.isdigit() else None
+    return status, length, ''
+
+
+def guess_download_url(update_info: str, version: str, filename: str) -> str:
+    parts = update_info.split('|')
+    if parts[0] != 'gh-releases-zsync' or len(parts) < 3:
+        return ''
+    base = f'https://github.com/{parts[1]}/{parts[2]}/releases/download'
+    for tag in (f'v{version}', version):
+        url = f'{base}/{tag}/{filename}'
+        if url_status(url)[0] == 200:
+            return url
+    return ''
+
+
+def check_download_url(url: str, size: int) -> None:
+    msg2(f'checking {url}')
+    status, length, problem = url_status(url)
+    if status is None:
+        warn(f'could not check the download URL: {problem}')
+    elif status != 200:
+        warn(f'the download URL answered HTTP {status}')
+    elif length is not None and length != size:
+        warn(f'the file at the URL has {length} bytes but the local AppImage has {size}: '
+             'the checksum in the PKGBUILD will not match the download')
+    else:
+        msg2('the URL serves a file of the same size as the local AppImage')
+        return
+    if INTERACTIVE and not confirm('Use this URL anyway?'):
+        raise Fatal('cancelled')
+
+
+def github_license(url: str) -> str:
+    m = re.match(r'https://github\.com/([^/]+)/([^/]+)/', url)
+    if not m:
+        return ''
+    proc = subprocess.run(['curl', '-fsSL', '--max-time', '15', '-A', USER_AGENT,
+                           '-H', 'Accept: application/vnd.github+json',
+                           f'https://api.github.com/repos/{m[1]}/{m[2]}'],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        return ''
+    try:
+        spdx = (json.loads(proc.stdout).get('license') or {}).get('spdx_id') or ''
+    except (ValueError, AttributeError):
+        return ''
+    return '' if spdx == 'NOASSERTION' else spdx
+
+
+def git_config(key: str, cwd: Path | None = None) -> str:
+    proc = subprocess.run(['git', 'config', '--get', key], cwd=cwd, capture_output=True, text=True)
+    return proc.stdout.strip()
+
+
+def aur_details(pkg: Package, appimage: Path, elf: ElfInfo, opts, old_pkgbuild: str) -> None:
+    """Fill in what an AUR package needs: download URL, homepage, license, maintainer."""
+    url = opts.url
+    if not url and INTERACTIVE:
+        print('  The AUR package downloads the AppImage from its upstream URL, e.g.\n'
+              '  https://github.com/<owner>/<repo>/releases/download/v1.2.3/App-1.2.3-x86_64.AppImage')
+        url = ask('Download URL of this AppImage',
+                  guess_download_url(elf.update_info, pkg.version, appimage.name))
+    if not url:
+        raise Fatal('--aur needs the download URL of the AppImage (--url)')
+    if not re.match(r'https?://\S+$', url):
+        raise Fatal(f'not an http(s) URL: {url}')
+    check_download_url(url, appimage.stat().st_size)
+    pkg.source_url = url
+
+    if not pkg.url:
+        pkg.url = homepage_from_url(url) or ask('Project homepage')
+    if not pkg.url:
+        warn('no homepage: set url= in the PKGBUILD')
+    if not opts.license and pkg.license == UNKNOWN_LICENSE:
+        found = github_license(url)
+        if re.fullmatch(r'(?:A|L)?GPL-\d\.\d', found):
+            # GitHub only sees the license text, so it reports the deprecated SPDX
+            # id, which means "-only". Projects may still say "or any later version".
+            warn(f'GitHub reports {found}: using {found}-only; use {found}-or-later instead '
+                 'if the project allows "any later version"')
+            found += '-only'
+        if found:
+            msg2(f'license {found} (from GitHub)')
+        pkg.license = ask('License of the application (SPDX identifier, e.g. MIT)',
+                          found or UNKNOWN_LICENSE)
+    if pkg.license == UNKNOWN_LICENSE:
+        warn(f'the license is {UNKNOWN_LICENSE}: set the real one in the PKGBUILD before publishing')
+
+    if opts.maintainer:
+        pkg.maintainers = [f'# Maintainer: {opts.maintainer}']
+    else:
+        pkg.maintainers = [line for line in old_pkgbuild.splitlines()
+                           if re.match(r'#\s*(Maintainer|Contributor):', line)]
+    if not pkg.maintainers:
+        name, email = git_config('user.name'), git_config('user.email')
+        who = f'{name} <{email}>' if name and email else ask('Maintainer ("Name <email>")')
+        if who:
+            pkg.maintainers = [f'# Maintainer: {who}']
+
+
+def finish_aur_repo(outdir: Path, pkg: Package, old_pkgbuild: str) -> None:
+    files = ['PKGBUILD', '.SRCINFO', '.gitignore', pkg.desktop_id] + ([pkg.icon_file] if pkg.icon_file else [])
+    (outdir / '.gitignore').write_text(
+        '# Track only the package sources, not downloads or build results.\n*\n'
+        + ''.join(f'!{name}\n' for name in files))
+    (outdir / '.SRCINFO').write_text(output(['makepkg', '--printsrcinfo'], cwd=outdir))
+
+    new_repo = not (outdir / '.git').exists()
+    if new_repo:
+        run(['git', 'init', '-q', '-b', 'master', outdir])
+        run(['git', '-C', outdir, 'remote', 'add', 'origin', AUR_REMOTE.format(pkg.pkgname)])
+    run(['git', '-C', outdir, 'add', '--', *files])
+    if subprocess.run(['git', '-C', str(outdir), 'diff', '--cached', '--quiet']).returncode == 0:
+        msg2('nothing changed since the last commit')
+        return
+    old = dict(re.findall(r'^(pkgver|pkgrel)=(\S+)', old_pkgbuild, re.M))
+    same_version = (old.get('pkgver'), old.get('pkgrel')) == (pkg.pkgver, pkg.pkgrel)
+    if new_repo:
+        message = f'Initial commit: {pkg.pkgname} {pkg.pkgver}-{pkg.pkgrel}'
+    elif same_version:
+        message = f'Regenerate package files for {pkg.pkgver}-{pkg.pkgrel}'
+        warn('the version did not change: bump --pkgrel so AUR users get the new files')
+    else:
+        message = f'Update to {pkg.pkgver}-{pkg.pkgrel}'
+    if subprocess.run(['git', '-C', str(outdir), 'commit', '-q', '-m', message]).returncode == 0:
+        msg2(f'committed "{message}"')
+    else:
+        warn('git commit failed; the files are staged, commit them yourself')
+
+
+def run_namcap(outdir: Path) -> None:
+    if not shutil.which('namcap'):
+        return
+    proc = subprocess.run(['namcap', 'PKGBUILD'], cwd=outdir, capture_output=True, text=True)
+    lines = (proc.stdout + proc.stderr).strip().splitlines()
+    for line in lines:
+        msg2('namcap: ' + line)
+    if not lines:
+        msg2('namcap: no complaints about the PKGBUILD')
+
+
+# -------------------------------------------------------- build & install
+
+def cache_dir() -> Path:
+    return Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / PROG
+
+
+def build_package(outdir: Path) -> list[Path]:
+    msg('Building the package with makepkg')
+    # --nodeps: runtime dependencies are irrelevant for repackaging, and
+    # pacman -U installs them from the repositories anyway.
+    run(['makepkg', '--force', '--nodeps', '--clean', '--nosign'], cwd=outdir)
+    listed = output(['makepkg', '--packagelist'], cwd=outdir).splitlines()
+    packages = [Path(p) for p in listed if p and Path(p).is_file()]
+    if not packages:
+        raise Fatal('makepkg did not produce a package')
+    return packages
+
+
+def install_package(packages: list[Path], pkgname: str, noconfirm: bool) -> None:
+    msg('Installing with pacman')
+    cmd = ['sudo', 'pacman', '-U'] + (['--noconfirm'] if noconfirm else []) + [str(p) for p in packages]
+    run(cmd)
+    files = output(['pacman', '-Qlq', pkgname]).splitlines()
+    msg(f'Installed {pkgname}:')
+    for path in files:
+        if not path.endswith('/'):
+            msg2(path)
+    msg2(f'remove it again with: sudo pacman -R {pkgname}')
+
+
+# --------------------------------------------------------------- per file
+
+def choose_output_dir(pkg: Package, appimage: Path, opts) -> tuple[Path, bool]:
+    """Return (directory, is_scratch). Scratch directories are ours to delete."""
+    if opts.install and not opts.aur and not opts.outdir:
+        return cache_dir() / 'build' / pkg.pkgname, True
+    parent = Path(opts.outdir).expanduser().resolve() if opts.outdir else appimage.parent
+    outdir = parent / pkg.pkgname
+    if outdir.exists() and not outdir.is_dir():
+        raise Fatal(f'{outdir} exists and is not a directory')
+    if outdir.is_dir() and any(outdir.iterdir()):
+        if opts.aur and (outdir / '.git').exists():
+            msg2(f'updating the git repository in {outdir}')
+        elif not (opts.force or confirm(f'{outdir} already exists. Overwrite the generated files in it?')):
+            raise Fatal(f'{outdir} already exists (use --force to overwrite it)')
+    return outdir, False
+
+
+def describe(pkg: Package) -> None:
+    msg(f'Package {pkg.pkgname} {pkg.pkgver}-{pkg.pkgrel} ({pkg.arch})')
+    msg2(f'version {pkg.version}, from {pkg.version_source}')
+    msg2(f'/usr/bin/{pkg.appname} -> {INSTALL_DIR}/{pkg.appname}.AppImage')
+    msg2(f'/usr/share/applications/{pkg.desktop_id}')
+    if pkg.icon_file:
+        msg2(f'/{pkg.icon_dir}/{pkg.icon_file}')
+    else:
+        warn('no icon found in the AppImage')
+    msg2('depends on ' + ' '.join(pkg.depends))
+
+
+def process(arg: str, opts) -> None:
+    appimage = Path(arg).expanduser().resolve()
+    if not appimage.is_file():
+        raise Fatal(f'{arg}: no such file')
+    msg(f'Reading {appimage}')
+    elf = read_elf(appimage)
+    if elf.appimage_type is None:
+        warn('no AppImage magic bytes in the ELF header; treating it as an AppImage anyway')
+    if not elf.arch:
+        raise Fatal(f'unsupported CPU architecture (ELF machine {elf.machine:#x})')
+    with tempfile.TemporaryDirectory(prefix=f'{PROG}-') as tmp:
+        pkg = collect_metadata(appimage, elf, Payload(appimage, elf, Path(tmp)), opts)
+    describe(pkg)
+
+    outdir, scratch = choose_output_dir(pkg, appimage, opts)
+    old = outdir / 'PKGBUILD'
+    old_pkgbuild = old.read_text(errors='replace') if old.is_file() and not scratch else ''
+    if opts.aur:
+        aur_details(pkg, appimage, elf, opts, old_pkgbuild)
+    try:
+        if scratch and outdir.exists():
+            shutil.rmtree(outdir)
+        outdir.mkdir(parents=True, exist_ok=True)
+        sums = write_package_files(outdir, pkg, appimage)
+        (outdir / 'PKGBUILD').write_text(render_pkgbuild(pkg, sums, appimage.name))
+    except OSError as e:
+        raise Fatal(f'cannot write to {outdir}: {e.strerror} (choose another place with --outdir)') from None
+    validate_desktop_file(outdir / pkg.desktop_id)
+
+    if opts.aur:
+        msg('Preparing the AUR git repository')
+        finish_aur_repo(outdir, pkg, old_pkgbuild)
+        run_namcap(outdir)
+    msg(f'PKGBUILD written to {outdir}')
+
+    if opts.build or opts.install:
+        packages = build_package(outdir)
+        for path in packages:
+            msg2(f'built {path}')
+        if opts.install:
+            install_package(packages, pkg.pkgname, opts.noconfirm)
+            if scratch and not opts.keep:
+                shutil.rmtree(outdir, ignore_errors=True)
+    elif opts.aur:
+        msg2(f'test it with: cd {shlex.quote(str(outdir))} && makepkg -si')
+        msg2(f'publish it with: cd {shlex.quote(str(outdir))} && git push -u origin master')
+    else:
+        msg2(f'build and install it with: cd {shlex.quote(str(outdir))} && makepkg -si')
+
+
+# -------------------------------------------------------- terminal & main
+
+TERMINALS = (
+    ('xdg-terminal-exec', ()),
+    ('konsole', ('-e',)),
+    ('gnome-terminal', ('--',)),
+    ('xfce4-terminal', ('-x',)),
+    ('mate-terminal', ('-x',)),
+    ('alacritty', ('-e',)),
+    ('kitty', ()),
+    ('foot', ()),
+    ('wezterm', ('start', '--')),
+    ('xterm', ('-e',)),
+)
+
+
+def find_terminal() -> list[str] | None:
+    custom = os.environ.get('APPIMAGE2PKGBUILD_TERMINAL', '').strip()
+    if custom:
+        return shlex.split(custom)
+    for name, args in TERMINALS:
+        path = shutil.which(name)
+        if path:
+            return [path, *args]
+    return None
+
+
+def relaunch_in_terminal(argv: list[str]) -> int:
+    """Run this command again in a terminal window (for file manager menus)."""
+    inner = [sys.executable, os.path.realpath(__file__), '--cwd', os.getcwd(),
+             *[a for a in argv if a != '--terminal'], '--pause']
+    terminal = find_terminal()
+    if terminal is None:
+        if shutil.which('notify-send'):
+            subprocess.run(['notify-send', '-a', PROG, '-i', 'dialog-error', f'{PROG}: no terminal found',
+                            'Install a terminal emulator or set APPIMAGE2PKGBUILD_TERMINAL.'])
+        return 1
+    subprocess.Popen([*terminal, *inner], start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 0
+
+
+def check_requirements(opts) -> None:
+    needed = []
+    if opts.build or opts.install or opts.aur:
+        needed.append('makepkg')
+        if os.geteuid() == 0:
+            raise Fatal('makepkg refuses to run as root; run this as your normal user')
+    if opts.aur:
+        needed += ['git', 'curl']
+    if opts.install:
+        needed += ['sudo', 'pacman']
+    missing = [tool for tool in needed if not shutil.which(tool)]
+    if missing:
+        raise Fatal('missing required programs: ' + ', '.join(missing))
+    if not shutil.which('unsquashfs'):
+        warn('unsquashfs (package squashfs-tools) is missing, so AppImages have to be run to unpack them')
+    if not re.fullmatch(r'[1-9][0-9]*(\.[0-9]+)?', opts.pkgrel):
+        raise Fatal(f'invalid pkgrel: {opts.pkgrel}')
+
+
+def parse_args(argv: list[str]):
+    p = argparse.ArgumentParser(
+        prog=PROG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description='Package an AppImage for pacman: install it system-wide with its desktop '
+                    'entry and icon, or prepare an AUR repository for it.',
+        epilog=f'''what gets installed:
+  {INSTALL_DIR}/<name>.AppImage, /usr/bin/<name>, the desktop entry from the AppImage
+  (Exec/Icon rewritten) and its best icon.
+
+examples:
+  {PROG} App-1.2.3-x86_64.AppImage          write ./<name>-appimage/PKGBUILD next to it
+  {PROG} -i App-1.2.3-x86_64.AppImage       build and install the package
+  {PROG} -a -u https://example.org/App-1.2.3-x86_64.AppImage -o ~/aur App-1.2.3-x86_64.AppImage''')
+    p.add_argument('appimages', nargs='+', metavar='APPIMAGE', help='AppImage file(s) to package')
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('-i', '--install', action='store_true',
+                      help='build the package and install it with pacman (uses sudo)')
+    mode.add_argument('-b', '--build', action='store_true', help='build the package, do not install it')
+    p.add_argument('-a', '--aur', action='store_true',
+                   help='create an AUR-ready git repository; the PKGBUILD downloads the AppImage from --url')
+    p.add_argument('-o', '--outdir', metavar='DIR',
+                   help='create the <pkgname>/ directory in DIR (default: next to the AppImage; '
+                        'with --install alone a temporary build directory is used)')
+    p.add_argument('-u', '--url', help='download URL of the AppImage (for --aur)')
+    p.add_argument('--name', help='application name: command in /usr/bin and file name in /opt/appimages')
+    p.add_argument('--pkgname', help='package name (default: <name>-appimage)')
+    p.add_argument('--pkgver', help='package version (default: detected from the AppImage)')
+    p.add_argument('--pkgrel', default='1', help='package release (default: 1)')
+    p.add_argument('--desc', help='package description')
+    p.add_argument('--homepage', help='project homepage (url= in the PKGBUILD)')
+    p.add_argument('--license', help='license as an SPDX identifier, e.g. MIT')
+    p.add_argument('--maintainer', help='"Name <email>" for the AUR PKGBUILD (default: from git config)')
+    p.add_argument('-f', '--force', action='store_true', help='overwrite files in an existing output directory')
+    p.add_argument('--keep', action='store_true', help='keep the temporary build directory of --install')
+    p.add_argument('--noconfirm', action='store_true',
+                   help='never ask questions; also passed to pacman')
+    p.add_argument('--terminal', action='store_true',
+                   help='open a terminal window to run in, unless already in one (for file manager menus)')
+    p.add_argument('--pause', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--cwd', help=argparse.SUPPRESS)
+    p.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    global INTERACTIVE
+    argv = sys.argv[1:] if argv is None else argv
+    opts = parse_args(argv)
+    if opts.cwd:
+        os.chdir(opts.cwd)
+    if opts.terminal and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return relaunch_in_terminal(argv)
+    INTERACTIVE = sys.stdin.isatty() and not opts.noconfirm
+
+    failed = []
+    try:
+        check_requirements(opts)
+        for arg in opts.appimages:
+            try:
+                process(arg, opts)
+            except Fatal as e:
+                error(f'{Path(arg).name}: {e}')
+                failed.append(arg)
+    except Fatal as e:
+        error(str(e))
+        failed = list(opts.appimages)
+    except KeyboardInterrupt:
+        print()
+        error('interrupted')
+        failed = list(opts.appimages)
+    except Exception:
+        traceback.print_exc()
+        failed = list(opts.appimages)
+
+    if opts.pause or opts.terminal:
+        print()
+        if failed:
+            error('failed, see the messages above')
+        else:
+            msg('Done')
+        try:
+            input('Press Enter to close this window...')
+        except (EOFError, KeyboardInterrupt):
+            pass
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
