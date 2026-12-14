@@ -1,4 +1,4 @@
-# appimage2pkgbuild
+# appimage2pkg
 
 Turn an AppImage into a pacman package: install it system-wide with its menu
 entry and icon, or prepare a git repository that is ready to push to the AUR.
@@ -26,7 +26,7 @@ Requirements: `python`, `squashfs-tools`, `base-devel` (makepkg), `sudo`; for
 AUR repositories also `git` and `curl`. `namcap` and `desktop-file-utils` are
 used when present.
 
-As a pacman package (`appimage2pkgbuild-git`), built from the commits in this
+As a pacman package (`appimage2pkg-git`), built from the commits in this
 repository:
 
 ```sh
@@ -55,7 +55,7 @@ same copy.
 Right-click an AppImage and open **AppImage → Arch package**:
 
 - **Install system-wide (pacman package)**: builds the package in
-  `~/.cache/appimage2pkgbuild/build/` and installs it with `sudo pacman -U`.
+  `~/.cache/appimage2pkg/build/` and installs it with `sudo pacman -U`.
 - **Create PKGBUILD folder**: writes `<pkgname>/` next to the AppImage, with the
   PKGBUILD, desktop entry, icon and the AppImage (hard-linked, so it takes no
   extra space). Build it later with `makepkg -si`.
@@ -65,7 +65,7 @@ Right-click an AppImage and open **AppImage → Arch package**:
 Each action opens a terminal window that stays open until you press Enter.
 It uses `xdg-terminal-exec` if installed, otherwise the first of Konsole,
 GNOME Terminal, Xfce Terminal, MATE Terminal, Alacritty, kitty, foot, WezTerm
-or xterm. To choose another, set `APPIMAGE2PKGBUILD_TERMINAL` to the command
+or xterm. To choose another, set `APPIMAGE2PKG_TERMINAL` to the command
 that runs a program in it, such as `alacritty -e` (the program and its
 arguments are appended). Set it in your session environment, for example in
 `~/.config/environment.d/`, so that Dolphin passes it on.
@@ -73,17 +73,17 @@ arguments are appended). Set it in your session environment, for example in
 ### From the command line
 
 ```sh
-appimage2pkgbuild Foo-1.2.3-x86_64.AppImage        # PKGBUILD folder next to the AppImage
-appimage2pkgbuild -i Foo-1.2.3-x86_64.AppImage     # build and install
-appimage2pkgbuild -b -o ~/pkgs Foo-1.2.3-x86_64.AppImage   # build only, in ~/pkgs/foo-appimage
-appimage2pkgbuild -a -o ~/aur \
+appimage2pkg Foo-1.2.3-x86_64.AppImage        # PKGBUILD folder next to the AppImage
+appimage2pkg -i Foo-1.2.3-x86_64.AppImage     # build and install
+appimage2pkg -b -o ~/pkgs Foo-1.2.3-x86_64.AppImage   # build only, in ~/pkgs/foo-appimage
+appimage2pkg -a -o ~/aur \
     -u https://github.com/owner/foo/releases/download/v1.2.3/Foo-1.2.3-x86_64.AppImage \
     Foo-1.2.3-x86_64.AppImage                      # AUR repository in ~/aur/foo-appimage
 ```
 
 Anything detected can be overridden: `--name`, `--pkgname`, `--pkgver`,
 `--pkgrel`, `--desc`, `--homepage`, `--license`, `--maintainer`. Run
-`appimage2pkgbuild --help` for all options.
+`appimage2pkg --help` for all options.
 
 ## How it works
 
@@ -142,3 +142,7 @@ make check
 
 The tests build small fake AppImages with `mksquashfs` and need `vercmp` and
 `makepkg` from pacman.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

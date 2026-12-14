@@ -13,13 +13,13 @@ check:
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 
 install:
-	install -Dm755 appimage2pkgbuild "$(DESTDIR)$(BINDIR)/appimage2pkgbuild"
+	install -Dm755 appimage2pkg "$(DESTDIR)$(BINDIR)/appimage2pkg"
 	install -dm755 "$(DESTDIR)$(SERVICEMENUDIR)"
-	sed 's|@BINDIR@|$(BINDIR)|g' servicemenus/appimage2pkgbuild.desktop \
-		> "$(DESTDIR)$(SERVICEMENUDIR)/appimage2pkgbuild.desktop"
+	sed 's|@BINDIR@|$(BINDIR)|g' servicemenus/appimage2pkg.desktop \
+		> "$(DESTDIR)$(SERVICEMENUDIR)/appimage2pkg.desktop"
 	# Dolphin ignores service menus in the home directory unless they are executable.
-	chmod 755 "$(DESTDIR)$(SERVICEMENUDIR)/appimage2pkgbuild.desktop"
+	chmod 755 "$(DESTDIR)$(SERVICEMENUDIR)/appimage2pkg.desktop"
 
 uninstall:
-	rm -f "$(DESTDIR)$(BINDIR)/appimage2pkgbuild" \
-		"$(DESTDIR)$(SERVICEMENUDIR)/appimage2pkgbuild.desktop"
+	rm -f "$(DESTDIR)$(BINDIR)/appimage2pkg" \
+		"$(DESTDIR)$(SERVICEMENUDIR)/appimage2pkg.desktop"

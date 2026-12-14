@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Turn an AppImage into a pacman package.
 
-appimage2pkgbuild reads an AppImage without running it, extracts its desktop
+appimage2pkg reads an AppImage without running it, extracts its desktop
 entry and icon, works out the version and writes a PKGBUILD that installs
 
     /opt/appimages/<app>.AppImage
@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 __version__ = '1.0.0'
-PROG = 'appimage2pkgbuild'
+PROG = 'appimage2pkg'
 INSTALL_DIR = '/opt/appimages'
 AUR_REMOTE = 'ssh://aur@aur.archlinux.org/{}.git'
 USER_AGENT = f'{PROG}/{__version__}'
@@ -1133,7 +1133,7 @@ TERMINALS = (
 
 
 def find_terminal() -> list[str] | None:
-    custom = os.environ.get('APPIMAGE2PKGBUILD_TERMINAL', '').strip()
+    custom = os.environ.get('APPIMAGE2PKG_TERMINAL', '').strip()
     if custom:
         return shlex.split(custom)
     for name, args in TERMINALS:
@@ -1151,7 +1151,7 @@ def relaunch_in_terminal(argv: list[str]) -> int:
     if terminal is None:
         if shutil.which('notify-send'):
             subprocess.run(['notify-send', '-a', PROG, '-i', 'dialog-error', f'{PROG}: no terminal found',
-                            'Install a terminal emulator or set APPIMAGE2PKGBUILD_TERMINAL.'])
+                            'Install a terminal emulator or set APPIMAGE2PKG_TERMINAL.'])
         return 1
     subprocess.Popen([*terminal, *inner], start_new_session=True, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
