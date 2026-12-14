@@ -397,6 +397,15 @@ class DistroAndMenuTests(unittest.TestCase):
             self.assertEqual([p.name for p in paths], ['appimage2pkg.desktop'])
             self.assertFalse((Path(tmp) / 'kio/servicemenus/appimage2pkg-others.desktop').exists())
 
+    def test_missing_terminal_is_reported(self):
+        calls = []
+        with mock.patch.dict(os.environ, {'APPIMAGE2PKG_TERMINAL': '/nonexistent/terminal -e'}), \
+                mock.patch.object(a2p.subprocess, 'run', lambda command, **kwargs: calls.append(command)), \
+                mock.patch.object(a2p, 'error'):
+            self.assertEqual(a2p.relaunch_in_terminal(['/x/App.AppImage']), 1)
+        if shutil.which('notify-send'):
+            self.assertIn('cannot start /nonexistent/terminal', calls[0][5])
+
     def test_nautilus_extension(self):
         extension = load_nautilus_extension()
         provider = extension.AppImage2PkgMenu()

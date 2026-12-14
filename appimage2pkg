@@ -1805,14 +1805,20 @@ def relaunch_in_terminal(argv: list[str]) -> int:
     inner = [sys.executable, os.path.realpath(__file__), '--cwd', os.getcwd(),
              *[a for a in argv if a != '--terminal'], '--pause']
     terminal = find_terminal()
-    if terminal is None:
-        if shutil.which('notify-send'):
-            subprocess.run(['notify-send', '-a', PROG, '-i', 'dialog-error', f'{PROG}: no terminal found',
-                            'Install a terminal emulator or set APPIMAGE2PKG_TERMINAL.'])
-        return 1
-    subprocess.Popen([*terminal, *inner], start_new_session=True, stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return 0
+    problem = 'no terminal found'
+    if terminal:
+        try:
+            subprocess.Popen([*terminal, *inner], start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return 0
+        except OSError as e:
+            problem = f'cannot start {terminal[0]}: {e.strerror}'
+    # Started from a file manager, nobody would see an error on stderr.
+    error(problem)
+    if shutil.which('notify-send'):
+        subprocess.run(['notify-send', '-a', PROG, '-i', 'dialog-error', f'{PROG}: {problem}',
+                        'Install a terminal emulator or set APPIMAGE2PKG_TERMINAL.'])
+    return 1
 
 
 def resolve_format(opts) -> None:
