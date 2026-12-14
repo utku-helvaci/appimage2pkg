@@ -5,18 +5,21 @@
 pkgname=appimage2pkg-git
 pkgver=1.0.0.r1.gce3ed23
 pkgrel=1
-pkgdesc='Package AppImages for pacman: install them system-wide or prepare AUR repositories'
+pkgdesc='Turn AppImages into pacman, .deb and .rpm packages, or prepare them for the AUR, a PPA or Copr'
 arch=('any')
 url="https://github.com/utku-helvaci/appimage2pkg"
 license=('MIT')
 depends=('python' 'squashfs-tools')
 makedepends=('git')
-optdepends=('base-devel: build and install the packages (makepkg)'
-            'sudo: install the packages with pacman'
+optdepends=('base-devel: build and install pacman packages (makepkg)'
+            'sudo: install the packages'
             'git: create AUR repositories'
             'namcap: check the PKGBUILDs of AUR repositories'
+            'dpkg: build source packages for Launchpad PPAs'
+            'rpm-tools: build .rpm packages'
             'desktop-file-utils: validate desktop entries'
-            'dolphin: right-click menu for AppImages'
+            'dolphin: right-click menu in Dolphin'
+            'nautilus-python: right-click menu in GNOME Files'
             'konsole: terminal window for the right-click menu')
 provides=("${pkgname%-git}")
 # The project was called appimage2pkgbuild before.

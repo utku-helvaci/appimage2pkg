@@ -1,22 +1,25 @@
 #!/usr/bin/python3
-"""Turn an AppImage into a pacman package.
+"""Turn an AppImage into a native package: pacman, .deb or .rpm.
 
 appimage2pkg reads an AppImage without running it, extracts its desktop
-entry and icon, works out the version and writes a PKGBUILD that installs
+entry and icon, works out the version and packages it so that it installs
 
     /opt/appimages/<app>.AppImage
     /usr/bin/<app>                        -> /opt/appimages/<app>.AppImage
     /usr/share/applications/<id>.desktop  (Exec= and Icon= rewritten)
     /usr/share/icons/hicolor/<size>/apps/<icon>.<ext>   (or /usr/share/pixmaps)
 
-It can then build and install that package, or lay it out as a git
-repository that is ready to push to the AUR.
+It writes the package files (PKGBUILD, debian/ directory or RPM spec),
+builds and installs the package, or prepares it for publishing on the AUR,
+a Launchpad PPA or Fedora Copr.
 """
 
 from __future__ import annotations
 
 import argparse
+import email.utils
 import hashlib
+import io
 import json
 import os
 import re
@@ -25,21 +28,24 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
+import textwrap
+import time
 import traceback
 import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-__version__ = '1.0.0'
+__version__ = '2.0.0'
 PROG = 'appimage2pkg'
 INSTALL_DIR = '/opt/appimages'
 AUR_REMOTE = 'ssh://aur@aur.archlinux.org/{}.git'
 USER_AGENT = f'{PROG}/{__version__}'
 UNKNOWN_LICENSE = 'LicenseRef-unknown'  # valid SPDX, unlike 'unknown'
 
-# ELF e_machine -> pacman architecture name.
+# ELF e_machine -> CPU architecture, named as pacman names it.
 ELF_ARCH = {0x03: 'i686', 0x28: 'armv7h', 0x3E: 'x86_64', 0xB7: 'aarch64', 0xF3: 'riscv64'}
 # Square sizes that have an apps/ directory in the hicolor icon theme.
 HICOLOR_SIZES = {16, 22, 24, 32, 36, 48, 64, 72, 96, 128, 192, 256, 512}
@@ -476,37 +482,46 @@ def parse_appstream(data: bytes) -> AppStream:
     return info
 
 
-# ------------------------------------------------------------ the package
+# ---------------------------------------------------------------- the app
 
 @dataclass
-class Package:
-    appname: str
-    pkgname: str
-    version: str
+class App:
+    """What the AppImage says about itself, the same for every package format."""
+    appimage: Path
+    name: str             # command in /usr/bin and file name in /opt/appimages
+    display_name: str     # Name= of the desktop entry
+    version: str          # as found, without a leading "v"
     version_source: str
-    pkgver: str
-    pkgrel: str
-    pkgdesc: str
-    arch: str
-    url: str = ''
-    license: str = UNKNOWN_LICENSE
-    depends: list[str] = field(default_factory=list)
-    desktop_id: str = ''
-    desktop: str = ''
+    summary: str          # one line, without a final period
+    homepage: str
+    license: str          # SPDX expression
+    arch: str             # CPU architecture, named as pacman names it
+    static_runtime: bool  # the static type2-runtime needs fusermount3, the old one libfuse2
+    update_info: str
+    desktop_id: str
+    desktop: str
     icon_name: str = ''
     icon_ext: str = ''
     icon_data: bytes = b''
-    icon_dir: str = ''
-    source_url: str = ''
-    maintainers: list[str] = field(default_factory=list)
+    icon_dir: str = ''    # relative to /
 
     @property
     def icon_file(self) -> str:
         return f'{self.icon_name}.{self.icon_ext}' if self.icon_data else ''
 
     @property
-    def appimage_file(self) -> str:
-        return f'{self.appname}-{self.pkgver}.AppImage'
+    def hicolor_icon(self) -> bool:
+        return self.icon_dir.startswith('usr/share/icons/hicolor/')
+
+    def files(self) -> list[tuple[str, str, object, int]]:
+        """What every package installs, as (path, kind, content, mode)."""
+        appimage = f'{INSTALL_DIR}/{self.name}.AppImage'
+        files = [(appimage, 'file', self.appimage, 0o755),
+                 (f'/usr/bin/{self.name}', 'symlink', appimage, 0o777),
+                 (f'/usr/share/applications/{self.desktop_id}', 'data', self.desktop.encode(), 0o644)]
+        if self.icon_file:
+            files.append((f'/{self.icon_dir}/{self.icon_file}', 'data', self.icon_data, 0o644))
+        return files
 
 
 def clean_name(text: str) -> str:
@@ -539,18 +554,6 @@ def version_from_filename(filename: str) -> str | None:
     stem = strip_appimage_ext(filename)
     m = VERSION_IN_NAME.search(stem) or DATE_IN_NAME.search(stem)
     return m.group(1) if m else None
-
-
-def sanitize_pkgver(version: str) -> str:
-    """Make a version string valid for pacman, keeping the ordering right.
-
-    The separator in front of a pre-release tag is dropped because vercmp only
-    sorts "1.2rc1" before "1.2": "1.2_rc1" or "1.2.rc1" would sort after it.
-    """
-    v = re.sub(r'^[vV](?=\d)', '', version.strip())
-    v = re.sub(rf'[-_.~+]+(?={PRERELEASE})', '', v, flags=re.I)
-    v = re.sub(r'[^A-Za-z0-9._+]+', '.', v)
-    return re.sub(r'\.{2,}', '.', v).strip('.')
 
 
 def detect_version(cli: str | None, entry: DesktopFile, filename: str,
@@ -651,7 +654,7 @@ def homepage_from_update_info(info: str) -> str:
     return ''
 
 
-def collect_metadata(appimage: Path, elf: ElfInfo, payload: Payload, opts) -> Package:
+def collect_app(appimage: Path, elf: ElfInfo, payload: Payload, opts) -> App:
     main = 'Desktop Entry'
     desktop_id, entry = None, None
     candidates = [p for p in payload.children('') if p.endswith('.desktop')] \
@@ -681,11 +684,8 @@ def collect_metadata(appimage: Path, elf: ElfInfo, payload: Payload, opts) -> Pa
         appstream = parse_appstream(data) if data else AppStream()
 
     appname = clean_name(opts.name) if opts.name else guess_appname(desktop_id, entry, appimage.name)
-    pkgname = clean_name(opts.pkgname) if opts.pkgname else f'{appname}-appimage'
-    for label, value in (('application name', appname), ('package name', pkgname)):
-        if not re.fullmatch(r'[a-z0-9@_+][a-z0-9@._+-]*', value or ''):
-            raise Fatal(f'could not work out a valid {label} ({value!r}); '
-                        f'pass --{"name" if label.startswith("app") else "pkgname"}')
+    if not re.fullmatch(r'[a-z0-9@_+][a-z0-9@._+-]*', appname or ''):
+        raise Fatal(f'could not work out a valid application name ({appname!r}); pass --name')
 
     if entry is None:
         warn('the AppImage has no desktop entry, writing a minimal one')
@@ -693,11 +693,9 @@ def collect_metadata(appimage: Path, elf: ElfInfo, payload: Payload, opts) -> Pa
         entry = DesktopFile(f'[Desktop Entry]\nType=Application\nName={appstream.name or appname}\n'
                             f'Icon={appname}\nCategories=Utility;\n')
     desktop_id = re.sub(r'[^A-Za-z0-9._@+-]', '-', desktop_id)
+    display_name = ' '.join((entry.get(main, 'Name') or appstream.name or appname).split())
 
     version, version_source = detect_version(opts.pkgver, entry, appimage.name, appstream)
-    pkgver = sanitize_pkgver(version)
-    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+]*', pkgver):
-        raise Fatal(f'cannot turn the version {version!r} into a valid pkgver; pass --pkgver')
 
     icon_key = entry.get(main, 'Icon') or ''
     icon_name = re.sub(r'\.(png|svgz?|xpm)$', '', PurePosixPath(icon_key).name, flags=re.I)
@@ -710,24 +708,148 @@ def collect_metadata(appimage: Path, elf: ElfInfo, payload: Payload, opts) -> Pa
     rewrite_desktop_entry(entry, f'/usr/bin/{appname}', icon_name if icon else None)
 
     summary = (opts.desc or appstream.summary or entry.get(main, 'Comment')
-               or entry.get(main, 'GenericName') or entry.get(main, 'Name') or appname)
-    summary = ' '.join(summary.split()).rstrip('.')
-    depends = ['fuse3' if elf.static else 'fuse2']
-    icon_dir = icon_install_dir(icon) if icon else ''
-    if icon_dir.startswith('usr/share/icons/hicolor/'):
-        depends.append('hicolor-icon-theme')
-
-    return Package(
-        appname=appname, pkgname=pkgname, version=version, version_source=version_source,
-        pkgver=pkgver, pkgrel=opts.pkgrel, pkgdesc=f'{summary} (AppImage)', arch=elf.arch,
-        url=opts.homepage or appstream.homepage or homepage_from_update_info(elf.update_info),
-        license=opts.license or appstream.license or UNKNOWN_LICENSE, depends=depends,
+               or entry.get(main, 'GenericName') or display_name)
+    return App(
+        appimage=appimage, name=appname, display_name=display_name, version=version,
+        version_source=version_source, summary=' '.join(summary.split()).rstrip('.'),
+        homepage=opts.homepage or appstream.homepage or homepage_from_update_info(elf.update_info),
+        license=opts.license or appstream.license or UNKNOWN_LICENSE, arch=elf.arch,
+        static_runtime=elf.static, update_info=elf.update_info,
         desktop_id=desktop_id, desktop=entry.text(),
         icon_name=icon_name if icon else '', icon_ext=icon.ext if icon else '',
-        icon_data=icon.data if icon else b'', icon_dir=icon_dir)
+        icon_data=icon.data if icon else b'', icon_dir=icon_install_dir(icon) if icon else '')
 
 
-# ---------------------------------------------------------------- PKGBUILD
+# -------------------------------------------------------- package formats
+
+# Debian and RPM names of the architectures in ELF_ARCH.
+ARCHES = {'x86_64': ('amd64', 'x86_64'), 'aarch64': ('arm64', 'aarch64'), 'i686': ('i386', 'i686'),
+          'armv7h': ('armhf', 'armv7hl'), 'riscv64': ('riscv64', 'riscv64')}
+DEFAULT_MAINTAINER = f'{PROG} <{PROG}@localhost>'
+
+
+@dataclass
+class Package:
+    """An App packaged in one format."""
+    name: str
+    version: str          # the upstream version, made valid for the format
+    release: str          # pkgrel, Debian revision or RPM release
+    arch: str             # as the format names it
+    depends: list[str]
+    summary: str
+    homepage: str
+    license: str
+    maintainer: str = ''  # "Name <email>"
+    header: list[str] = field(default_factory=list)  # comment lines at the top of a PKGBUILD
+    previous: str = ''    # the PKGBUILD that this one replaces
+    source_url: str = ''  # where the AppImage is downloaded from, when publishing
+    series: str = ''      # Ubuntu series of a PPA upload
+
+    @property
+    def full_version(self) -> str:
+        return f'{self.version}-{self.release}'
+
+
+def version_for(fmt: str, version: str) -> str:
+    """Make a version valid for a package format without breaking its ordering.
+
+    pacman's vercmp only sorts "1.2rc1" before "1.2" ("1.2_rc1" or "1.2.rc1"
+    sort after it), so the separator before a pre-release tag is dropped.
+    dpkg and rpm sort "~" before everything, so there it becomes "1.2~rc1".
+    """
+    v = re.sub(r'^[vV](?=\d)', '', version.strip())
+    if fmt == 'pacman':
+        v = re.sub(rf'[-_.~+]+(?={PRERELEASE})', '', v, flags=re.I)
+        allowed = 'A-Za-z0-9._+'
+    else:
+        v = re.sub(rf'[-_.~+]+(?={PRERELEASE})', '~', v, flags=re.I)
+        allowed = 'A-Za-z0-9.+~' if fmt == 'deb' else 'A-Za-z0-9._+~'
+    v = re.sub(f'[^{allowed}]+', '.', v)
+    return re.sub(r'\.{2,}', '.', v).strip('.')
+
+
+def valid_version(fmt: str, app: App, pattern: str) -> str:
+    version = version_for(fmt, app.version)
+    if not re.fullmatch(pattern, version):
+        raise Fatal(f'cannot turn the version {app.version!r} into a valid {fmt} version; pass --pkgver')
+    return version
+
+
+def valid_name(name: str, pattern: str) -> str:
+    if not re.fullmatch(pattern, name):
+        raise Fatal(f'{name!r} is not a valid package name; pass --pkgname')
+    return name
+
+
+def find_maintainer(opts) -> str:
+    """"Name <email>" from --maintainer, DEBFULLNAME and DEBEMAIL, or git config."""
+    if opts.maintainer:
+        return one_line(opts.maintainer.strip())
+    email = os.environ.get('DEBEMAIL', '')
+    if re.search(r'<\S+@\S+>', email):
+        return one_line(email.strip())
+    name = os.environ.get('DEBFULLNAME', '')
+    if shutil.which('git'):
+        name, email = name or git_config('user.name'), email or git_config('user.email')
+    return one_line(f'{name} <{email}>') if name and email else ''
+
+
+def write_app_files(directory: Path, app: App) -> list[str]:
+    """Write the desktop entry and the icon; return their sha256 sums."""
+    desktop = app.desktop.encode()
+    (directory / app.desktop_id).write_bytes(desktop)
+    sums = [hashlib.sha256(desktop).hexdigest()]
+    if app.icon_file:
+        (directory / app.icon_file).write_bytes(app.icon_data)
+        sums.append(hashlib.sha256(app.icon_data).hexdigest())
+    return sums
+
+
+def report_installed(app: App, pkg: Package, listing: list[str], remove: str) -> None:
+    installed = set(listing)
+    msg(f'Installed {pkg.name}:')
+    for path, *_ in app.files():
+        if path in installed:
+            msg2(path)
+    msg2(f'remove it again with: {remove}')
+
+
+class Format:
+    """A package format: how to write, build, install and publish its packages."""
+    key = noun = channel = ''
+    create_label = create_hint = publish_label = publish_hint = ''
+    create_args: list[str] = []
+    publish_icon = 'document-send'
+
+    def package(self, app: App, opts) -> Package:
+        raise NotImplementedError
+
+    def dir_name(self, pkg: Package, publish: bool) -> str:
+        raise NotImplementedError
+
+    def requirements(self, opts) -> list[str]:
+        return []
+
+    def prepare_publish(self, app: App, pkg: Package, elf: ElfInfo, opts) -> None:
+        publishing_details(app, pkg, elf, opts, url_required=False)
+
+    def write(self, outdir: Path, app: App, pkg: Package, opts) -> None:
+        raise NotImplementedError
+
+    def finish_publish(self, outdir: Path, app: App, pkg: Package, opts) -> None:
+        pass
+
+    def build(self, outdir: Path, app: App, pkg: Package, opts) -> list[Path]:
+        raise NotImplementedError
+
+    def install(self, files: list[Path], app: App, pkg: Package, opts) -> None:
+        raise NotImplementedError
+
+    def next_steps(self, outdir: Path, pkg: Package, opts) -> None:
+        pass
+
+
+# ------------------------------------------------------------------ pacman
 
 def sq(text: str) -> str:
     """Quote for bash, single quotes."""
@@ -743,49 +865,53 @@ def bash_array(name: str, items: list[str]) -> str:
     return f'{name}=(' + ('\n' + ' ' * (len(name) + 2)).join(items) + ')'
 
 
-def appimage_source(pkg: Package) -> str:
+def one_line(text: str) -> str:
+    """Keep untrusted text (file names, git config) from breaking out of a line."""
+    return re.sub(r'[\x00-\x1f\x7f]', '?', text)
+
+
+def version_pattern(version: str) -> str:
+    """Matches the version in a URL, but not inside a longer version."""
+    return r'(?<![0-9.])' + re.escape(version) + r'(?![0-9]|\.[0-9])'
+
+
+def appimage_source(app: App, pkg: Package) -> str:
     if not pkg.source_url:
         return '"${_appimage}"'
     url = dq_escape(pkg.source_url)
-    if pkg.version == pkg.pkgver:
+    if app.version == pkg.version:
         # Use ${pkgver} in the URL so a version bump only touches pkgver.
-        pattern = r'(?<![0-9.])' + re.escape(pkg.version) + r'(?![0-9]|\.[0-9])'
-        url = re.sub(pattern, lambda _: '${pkgver}', url)
+        url = re.sub(version_pattern(app.version), lambda _: '${pkgver}', url)
     # The package has a single arch, so this is the same URL; namcap asks for it.
     url = re.sub(r'\b' + re.escape(pkg.arch) + r'\b', lambda _: '${CARCH}', url)
     return f'"${{_appimage}}::{url}"'
 
 
-def one_line(text: str) -> str:
-    """Keep untrusted text (file names, git config) from breaking out of a comment."""
-    return re.sub(r'[\x00-\x1f\x7f]', '?', text)
-
-
-def render_pkgbuild(pkg: Package, sums: list[str], appimage_name: str) -> str:
+def render_pkgbuild(app: App, pkg: Package, sums: list[str]) -> str:
     out = []
     if pkg.source_url:
-        out += [one_line(m) for m in pkg.maintainers] or ['# Maintainer: Your Name <your at email dot com>']
+        out += [one_line(m) for m in pkg.header] or ['# Maintainer: Your Name <your at email dot com>']
     else:
-        out.append(f'# Generated by {PROG} {__version__} from {one_line(appimage_name)}')
+        out.append(f'# Generated by {PROG} {__version__} from {one_line(app.appimage.name)}')
     out += ['',
-            f'_appname={pkg.appname}',
-            f'pkgname={pkg.pkgname}',
-            f'pkgver={pkg.pkgver}',
-            f'pkgrel={pkg.pkgrel}',
-            f'pkgdesc="{dq_escape(pkg.pkgdesc)}"',
+            f'_appname={app.name}',
+            f'pkgname={pkg.name}',
+            f'pkgver={pkg.version}',
+            f'pkgrel={pkg.release}',
+            f'pkgdesc="{dq_escape(pkg.summary)}"',
             f"arch=('{pkg.arch}')"]
-    if pkg.url:
-        out.append(f'url="{dq_escape(pkg.url)}"')
+    if pkg.homepage:
+        out.append(f'url="{dq_escape(pkg.homepage)}"')
     out.append(f'license=({sq(pkg.license)})')
     out.append('depends=(' + ' '.join(sq(d) for d in pkg.depends) + ')')
-    if pkg.pkgname != pkg.appname:
+    if pkg.name != app.name:
         out += ['provides=("${_appname}=${pkgver}")', 'conflicts=("${_appname}")']
     # Stripping would cut the file system image off the end of the AppImage.
     out.append("options=('!strip' '!debug')")
     out.append('_appimage="${_appname}-${pkgver}.AppImage"')
-    sources = [appimage_source(pkg), sq(pkg.desktop_id)]
-    if pkg.icon_file:
-        sources.append(sq(pkg.icon_file))
+    sources = [appimage_source(app, pkg), sq(app.desktop_id)]
+    if app.icon_file:
+        sources.append(sq(app.icon_file))
     out.append(bash_array('source', sources))
     out.append('noextract=("${_appimage}")')
     out.append(bash_array('sha256sums', [sq(s) for s in sums]))
@@ -794,10 +920,10 @@ def render_pkgbuild(pkg: Package, sums: list[str], appimage_name: str) -> str:
             f'  install -Dm755 "${{_appimage}}" "${{pkgdir}}{INSTALL_DIR}/${{_appname}}.AppImage"',
             '  install -dm755 "${pkgdir}/usr/bin"',
             f'  ln -s "{INSTALL_DIR}/${{_appname}}.AppImage" "${{pkgdir}}/usr/bin/${{_appname}}"',
-            f'  install -Dm644 {sq(pkg.desktop_id)} '
-            f'"${{pkgdir}}/usr/share/applications/{pkg.desktop_id}"']
-    if pkg.icon_file:
-        out.append(f'  install -Dm644 {sq(pkg.icon_file)} "${{pkgdir}}/{pkg.icon_dir}/{pkg.icon_file}"')
+            f'  install -Dm644 {sq(app.desktop_id)} '
+            f'"${{pkgdir}}/usr/share/applications/{app.desktop_id}"']
+    if app.icon_file:
+        out.append(f'  install -Dm644 {sq(app.icon_file)} "${{pkgdir}}/{app.icon_dir}/{app.icon_file}"')
     out.append('}')
     return '\n'.join(out) + '\n'
 
@@ -824,31 +950,527 @@ def link_or_copy(src: Path, dest: Path) -> None:
         shutil.copy2(src, dest)
 
 
-def write_package_files(outdir: Path, pkg: Package, appimage: Path) -> list[str]:
-    """Write the sources next to the PKGBUILD; return their sha256 sums in source order."""
-    if pkg.source_url:  # AUR: the AppImage is downloaded from the URL
-        sums = [sha256_file(appimage)]
-    else:
-        link_or_copy(appimage, outdir / pkg.appimage_file)
-        sums = [sha256_file(outdir / pkg.appimage_file)]
-    desktop = pkg.desktop.encode()
-    (outdir / pkg.desktop_id).write_bytes(desktop)
-    sums.append(hashlib.sha256(desktop).hexdigest())
-    if pkg.icon_file:
-        (outdir / pkg.icon_file).write_bytes(pkg.icon_data)
-        sums.append(hashlib.sha256(pkg.icon_data).hexdigest())
-    return sums
+def finish_aur_repo(outdir: Path, app: App, pkg: Package) -> None:
+    files = ['PKGBUILD', '.SRCINFO', '.gitignore', app.desktop_id] + ([app.icon_file] if app.icon_file else [])
+    (outdir / '.gitignore').write_text(
+        '# Track only the package sources, not downloads or build results.\n*\n'
+        + ''.join(f'!{name}\n' for name in files))
+    (outdir / '.SRCINFO').write_text(output(['makepkg', '--printsrcinfo'], cwd=outdir))
 
-
-def validate_desktop_file(path: Path) -> None:
-    if not shutil.which('desktop-file-validate'):
+    new_repo = not (outdir / '.git').exists()
+    if new_repo:
+        run(['git', 'init', '-q', '-b', 'master', outdir])
+        run(['git', '-C', outdir, 'remote', 'add', 'origin', AUR_REMOTE.format(pkg.name)])
+    run(['git', '-C', outdir, 'add', '--', *files])
+    if subprocess.run(['git', '-C', str(outdir), 'diff', '--cached', '--quiet']).returncode == 0:
+        msg2('nothing changed since the last commit')
         return
-    proc = subprocess.run(['desktop-file-validate', str(path)], capture_output=True, text=True)
-    for line in (proc.stdout + proc.stderr).splitlines():
-        msg2('desktop-file-validate: ' + line.removeprefix(f'{path}: '))
+    old = dict(re.findall(r'^(pkgver|pkgrel)=(\S+)', pkg.previous, re.M))
+    if new_repo:
+        message = f'Initial commit: {pkg.name} {pkg.full_version}'
+    elif (old.get('pkgver'), old.get('pkgrel')) == (pkg.version, pkg.release):
+        message = f'Regenerate package files for {pkg.full_version}'
+        warn('the version did not change: bump --pkgrel so AUR users get the new files')
+    else:
+        message = f'Update to {pkg.full_version}'
+    if subprocess.run(['git', '-C', str(outdir), 'commit', '-q', '-m', message]).returncode == 0:
+        msg2(f'committed "{message}"')
+    else:
+        warn('git commit failed; the files are staged, commit them yourself')
 
 
-# --------------------------------------------------------------------- AUR
+def run_namcap(outdir: Path) -> None:
+    if not shutil.which('namcap'):
+        return
+    proc = subprocess.run(['namcap', 'PKGBUILD'], cwd=outdir, capture_output=True, text=True)
+    lines = (proc.stdout + proc.stderr).strip().splitlines()
+    for line in lines:
+        msg2('namcap: ' + line)
+    if not lines:
+        msg2('namcap: no complaints about the PKGBUILD')
+
+
+class Pacman(Format):
+    key, noun, channel = 'pacman', 'pacman package', 'AUR'
+    create_label, create_hint, create_args = 'Create PKGBUILD folder', 'Arch', []
+    publish_label, publish_hint, publish_icon = 'Create AUR git repository', 'Arch', 'folder-git'
+
+    def package(self, app, opts):
+        name = valid_name(clean_name(opts.pkgname) if opts.pkgname else f'{app.name}-appimage',
+                          r'[a-z0-9@_+][a-z0-9@._+-]*')
+        version = valid_version('pacman', app, r'[A-Za-z0-9][A-Za-z0-9._+]*')
+        depends = ['fuse3' if app.static_runtime else 'fuse2']
+        if app.hicolor_icon:
+            depends.append('hicolor-icon-theme')
+        return Package(name, version, opts.pkgrel, app.arch, depends, f'{app.summary} (AppImage)',
+                       app.homepage, app.license)
+
+    def dir_name(self, pkg, publish):
+        return pkg.name
+
+    def requirements(self, opts):
+        needed = ['makepkg'] if opts.build or opts.install or opts.publish else []
+        if opts.publish:
+            needed += ['git', 'curl']
+        if opts.install:
+            needed += ['sudo', 'pacman']
+        return needed
+
+    def prepare_publish(self, app, pkg, elf, opts):
+        publishing_details(app, pkg, elf, opts, url_required=True)
+        if opts.maintainer:
+            pkg.header = [f'# Maintainer: {one_line(opts.maintainer)}']
+        else:
+            pkg.header = [line for line in pkg.previous.splitlines()
+                          if re.match(r'#\s*(Maintainer|Contributor):', line)]
+        if not pkg.header:
+            who = find_maintainer(opts) or ask('Maintainer ("Name <email>")')
+            if who:
+                pkg.header = [f'# Maintainer: {who}']
+
+    def write(self, outdir, app, pkg, opts):
+        if pkg.source_url:  # the AUR package downloads the AppImage
+            sums = [sha256_file(app.appimage)]
+        else:
+            local = outdir / f'{app.name}-{pkg.version}.AppImage'
+            link_or_copy(app.appimage, local)
+            sums = [sha256_file(local)]
+        sums += write_app_files(outdir, app)
+        (outdir / 'PKGBUILD').write_text(render_pkgbuild(app, pkg, sums))
+
+    def finish_publish(self, outdir, app, pkg, opts):
+        msg('Preparing the AUR git repository')
+        finish_aur_repo(outdir, app, pkg)
+        run_namcap(outdir)
+
+    def build(self, outdir, app, pkg, opts):
+        msg('Building the package with makepkg')
+        # --nodeps: runtime dependencies are irrelevant for repackaging, and
+        # pacman -U installs them from the repositories anyway.
+        run(['makepkg', '--force', '--nodeps', '--clean', '--nosign'], cwd=outdir)
+        listed = output(['makepkg', '--packagelist'], cwd=outdir).splitlines()
+        packages = [Path(p) for p in listed if p and Path(p).is_file()]
+        if not packages:
+            raise Fatal('makepkg did not produce a package')
+        return packages
+
+    def install(self, files, app, pkg, opts):
+        msg('Installing with pacman')
+        run(['sudo', 'pacman', '-U'] + (['--noconfirm'] if opts.noconfirm else []) + [str(f) for f in files])
+        report_installed(app, pkg, output(['pacman', '-Qlq', pkg.name]).splitlines(),
+                         f'sudo pacman -R {pkg.name}')
+
+    def next_steps(self, outdir, pkg, opts):
+        where = shlex.quote(str(outdir))
+        if opts.build or opts.install:
+            return
+        if opts.publish:
+            msg2(f'test it with: cd {where} && makepkg -si')
+            msg2(f'publish it with: cd {where} && git push -u origin master')
+        else:
+            msg2(f'build and install it with: cd {where} && makepkg -si')
+
+
+# --------------------------------------------------------------------- deb
+
+class _Md5Reader:
+    """File wrapper that computes the MD5 sum of what is read through it."""
+
+    def __init__(self, f):
+        self.f, self.md5 = f, hashlib.md5(usedforsecurity=False)
+
+    def read(self, size=-1):
+        data = self.f.read(size)
+        self.md5.update(data)
+        return data
+
+
+def _tarinfo(name: str, kind: bytes, mode: int, mtime: int, size: int = 0, linkname: str = '') -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type, info.mode, info.mtime, info.size, info.linkname = kind, mode, mtime, size, linkname
+    info.uid = info.gid = 0
+    info.uname = info.gname = 'root'
+    return info
+
+
+def deb_relations(app: App, pkg: Package) -> list[str]:
+    if pkg.name == app.name or not re.fullmatch(r'[a-z0-9][a-z0-9.+-]+', app.name):
+        return []
+    return [f'Provides: {app.name} (= {pkg.version})', f'Conflicts: {app.name}']
+
+
+def deb_description(app: App, pkg: Package) -> list[str]:
+    text = f'{app.display_name} as an AppImage, installed system-wide with its desktop entry and icon.'
+    return [f'Description: {pkg.summary}'] + [' ' + line for line in textwrap.wrap(text, 72)]
+
+
+def deb_control(app: App, pkg: Package, installed_kib: int) -> str:
+    lines = [f'Package: {pkg.name}', f'Version: {pkg.full_version}', f'Architecture: {pkg.arch}',
+             f'Maintainer: {pkg.maintainer or DEFAULT_MAINTAINER}', f'Installed-Size: {installed_kib}',
+             'Depends: ' + ', '.join(pkg.depends), *deb_relations(app, pkg),
+             'Section: misc', 'Priority: optional']
+    if pkg.homepage:
+        lines.append(f'Homepage: {pkg.homepage}')
+    return '\n'.join(lines + deb_description(app, pkg)) + '\n'
+
+
+def write_deb(path: Path, app: App, pkg: Package) -> None:
+    """Write a binary .deb without dpkg-deb: an ar archive of debian-binary,
+    control.tar.gz and data.tar.gz, with everything owned by root."""
+    files = app.files()
+    sizes = [content.stat().st_size if kind == 'file' else len(content) if kind == 'data' else 0
+             for _, kind, content, _ in files]
+    dirs = sorted({str(parent) for dest, *_ in files for parent in PurePosixPath(dest).parents} - {'/'})
+    mtime = int(time.time())
+    with tempfile.TemporaryDirectory(prefix=f'{PROG}-deb-') as tmp:
+        data_tar, control_tar = Path(tmp) / 'data.tar.gz', Path(tmp) / 'control.tar.gz'
+        md5sums = []
+        with tarfile.open(data_tar, 'w:gz', format=tarfile.GNU_FORMAT) as tar:
+            for directory in ['', *dirs]:
+                tar.addfile(_tarinfo(f'.{directory}/', tarfile.DIRTYPE, 0o755, mtime))
+            for (dest, kind, content, mode), size in zip(files, sizes):
+                if kind == 'symlink':
+                    tar.addfile(_tarinfo(f'.{dest}', tarfile.SYMTYPE, mode, mtime, linkname=content))
+                    continue
+                with (open(content, 'rb') if kind == 'file' else io.BytesIO(content)) as source:
+                    reader = _Md5Reader(source)
+                    tar.addfile(_tarinfo(f'.{dest}', tarfile.REGTYPE, mode, mtime, size), reader)
+                md5sums.append(f'{reader.md5.hexdigest()}  {dest.lstrip("/")}\n')
+        installed_kib = sum((size + 1023) // 1024 for size in sizes) + len(dirs)
+        members = {'control': deb_control(app, pkg, installed_kib).encode(),
+                   'md5sums': ''.join(md5sums).encode()}
+        with tarfile.open(control_tar, 'w:gz', format=tarfile.GNU_FORMAT) as tar:
+            tar.addfile(_tarinfo('./', tarfile.DIRTYPE, 0o755, mtime))
+            for name, data in members.items():
+                tar.addfile(_tarinfo(f'./{name}', tarfile.REGTYPE, 0o644, mtime, len(data)), io.BytesIO(data))
+        with open(path, 'wb') as out:
+            out.write(b'!<arch>\n')
+            for name, source in (('debian-binary', None), ('control.tar.gz', control_tar),
+                                 ('data.tar.gz', data_tar)):
+                size = 4 if source is None else source.stat().st_size
+                out.write(f'{name:<16}{mtime:<12}{0:<6}{0:<6}{"100644":<8}{size:<10}`\n'.encode())
+                if source is None:
+                    out.write(b'2.0\n')
+                else:
+                    with open(source, 'rb') as f:
+                        shutil.copyfileobj(f, out)
+                if size % 2:
+                    out.write(b'\n')
+
+
+def write_debian_dir(debian: Path, app: App, pkg: Package, distribution: str) -> None:
+    """The debian/ directory of a source package, as Launchpad builds it."""
+    (debian / 'source').mkdir(parents=True, exist_ok=True)
+    maintainer = pkg.maintainer or DEFAULT_MAINTAINER
+    control = [f'Source: {pkg.name}', 'Section: misc', 'Priority: optional', f'Maintainer: {maintainer}',
+               'Build-Depends: debhelper-compat (= 13)', 'Standards-Version: 4.6.2']
+    if pkg.homepage:
+        control.append(f'Homepage: {pkg.homepage}')
+    control += ['Rules-Requires-Root: no', '', f'Package: {pkg.name}', f'Architecture: {pkg.arch}',
+                'Depends: ${misc:Depends}, ' + ', '.join(pkg.depends), *deb_relations(app, pkg),
+                *deb_description(app, pkg)]
+    target = f'debian/{pkg.name}'
+    install = [f'install -Dm755 {app.name}.AppImage {target}{INSTALL_DIR}/{app.name}.AppImage',
+               f'install -dm755 {target}/usr/bin',
+               f'ln -s {INSTALL_DIR}/{app.name}.AppImage {target}/usr/bin/{app.name}',
+               f'install -Dm644 debian/{app.desktop_id} {target}/usr/share/applications/{app.desktop_id}']
+    if app.icon_file:
+        install.append(f'install -Dm644 debian/{app.icon_file} {target}/{app.icon_dir}/{app.icon_file}')
+    rules = ['#!/usr/bin/make -f', '', '%:', '\tdh $@', '',
+             '# The AppImage is installed as it is: stripping would cut off its file system image.',
+             'override_dh_strip override_dh_dwz override_dh_shlibdeps override_dh_strip_nondeterminism:',
+             '', 'override_dh_auto_install:', *[f'\t{line}' for line in install]]
+    changelog = [f'{pkg.name} ({pkg.full_version}) {distribution}; urgency=medium', '',
+                 f'  * Package {one_line(app.appimage.name)}.', '',
+                 f' -- {maintainer}  {email.utils.formatdate(localtime=True)}']
+    source = pkg.source_url or pkg.homepage
+    copyright_ = ['Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/',
+                  f'Upstream-Name: {app.display_name}', *([f'Source: {source}'] if source else []),
+                  '', 'Files: *', f'Copyright: the {app.display_name} authors', f'License: {pkg.license}',
+                  f' {app.display_name} is distributed by its authors under this license'
+                  + (f'; see {pkg.homepage}.' if pkg.homepage else '.')]
+    texts = {'control': control, 'rules': rules, 'changelog': changelog, 'copyright': copyright_,
+             'source/format': ['3.0 (quilt)']}
+    if app.icon_ext in ('png', 'svgz'):
+        texts['source/include-binaries'] = [f'debian/{app.icon_file}']
+    for name, lines in texts.items():
+        (debian / name).write_text('\n'.join(lines) + '\n')
+    (debian / 'rules').chmod(0o755)
+    write_app_files(debian, app)
+
+
+def make_orig_tarball(path: Path, top: str, app: App) -> None:
+    if path.exists():
+        msg2(f'keeping {path.name}: every upload of a version needs the same one')
+        return
+    stat = app.appimage.stat()
+    with tarfile.open(path, 'w:gz', format=tarfile.GNU_FORMAT) as tar:
+        tar.addfile(_tarinfo(f'{top}/', tarfile.DIRTYPE, 0o755, int(stat.st_mtime)))
+        with open(app.appimage, 'rb') as f:
+            tar.addfile(_tarinfo(f'{top}/{app.name}.AppImage', tarfile.REGTYPE, 0o755,
+                                 int(stat.st_mtime), stat.st_size), f)
+
+
+class Deb(Format):
+    key, noun, channel = 'deb', '.deb package', 'Launchpad PPA'
+    create_label, create_hint, create_args = 'Create .deb package', 'Debian, Ubuntu', ['--build']
+    publish_label, publish_hint = 'Create Launchpad PPA upload', 'Ubuntu'
+
+    def package(self, app, opts):
+        base = opts.pkgname or f'{app.name}-appimage'
+        name = valid_name(re.sub(r'[^a-z0-9.+-]+', '-', base.lower()).strip('-.+'), r'[a-z0-9][a-z0-9.+-]+')
+        version = valid_version('deb', app, r'[0-9][A-Za-z0-9.+~]*')
+        depends = ['fuse3' if app.static_runtime else 'libfuse2t64 | libfuse2']
+        if app.hicolor_icon:
+            depends.append('hicolor-icon-theme')
+        return Package(name, version, opts.pkgrel, ARCHES[app.arch][0], depends, f'{app.summary} (AppImage)',
+                       app.homepage, app.license, maintainer=find_maintainer(opts))
+
+    def dir_name(self, pkg, publish):
+        return f'{pkg.name}-ppa' if publish else f'{pkg.name}-deb'
+
+    def requirements(self, opts):
+        needed = ['sudo', 'apt-get'] if opts.install else []
+        if opts.publish and opts.url:
+            needed.append('curl')
+        return needed
+
+    def prepare_publish(self, app, pkg, elf, opts):
+        info = os_release()
+        series = opts.series or info.get('UBUNTU_CODENAME') or (
+            info.get('VERSION_CODENAME', '') if info.get('ID') == 'ubuntu' else '')
+        if not opts.series:
+            series = ask('Ubuntu series to upload to (e.g. noble)', series)
+        if not re.fullmatch(r'[a-z]+', series or ''):
+            raise Fatal('a PPA upload needs the Ubuntu series to build for, e.g. --series noble')
+        pkg.series, pkg.release = series, f'{pkg.release}~{series}'
+        publishing_details(app, pkg, elf, opts, url_required=False)
+        if not opts.maintainer:
+            pkg.maintainer = ask('Maintainer, as on the GPG key that Launchpad knows ("Name <email>")',
+                                 pkg.maintainer)
+        if not pkg.maintainer:
+            raise Fatal('a PPA upload needs a maintainer whose GPG key Launchpad knows; '
+                        'pass --maintainer "Name <email>"')
+
+    def write(self, outdir, app, pkg, opts):
+        if opts.publish:
+            tree = outdir / f'{pkg.name}-{pkg.version}'
+            tree.mkdir(exist_ok=True)
+            link_or_copy(app.appimage, tree / f'{app.name}.AppImage')
+            write_debian_dir(tree / 'debian', app, pkg, pkg.series)
+            make_orig_tarball(outdir / f'{pkg.name}_{pkg.version}.orig.tar.gz', tree.name, app)
+        else:
+            link_or_copy(app.appimage, outdir / f'{app.name}.AppImage')
+            write_debian_dir(outdir / 'debian', app, pkg, 'UNRELEASED')
+
+    def finish_publish(self, outdir, app, pkg, opts):
+        tree = outdir / f'{pkg.name}-{pkg.version}'
+        command = ['dpkg-buildpackage', '-S', '-sa', '-d', '-nc']
+        if not shutil.which('dpkg-buildpackage'):
+            warn('dpkg-buildpackage (package dpkg-dev) is missing, so the source package was not built')
+            msg2(f'build it with: cd {shlex.quote(str(tree))} && {shlex.join(command)}')
+            return
+        msg('Building the source package for Launchpad')
+        if INTERACTIVE and shutil.which('gpg'):
+            if subprocess.run(command, cwd=tree).returncode == 0:
+                return
+            warn('signing did not work, so the source package is built unsigned')
+        run(command + ['-us', '-uc'], cwd=tree)
+        changes = outdir / f'{pkg.name}_{pkg.full_version}_source.changes'
+        msg2(f'sign it with: debsign {shlex.quote(str(changes))}')
+
+    def build(self, outdir, app, pkg, opts):
+        msg('Building the .deb package')
+        path = outdir / f'{pkg.name}_{pkg.full_version}_{pkg.arch}.deb'
+        write_deb(path, app, pkg)
+        return [path]
+
+    def install(self, files, app, pkg, opts):
+        msg('Installing with apt')
+        run(['sudo', 'apt-get', 'install', '--reinstall'] + (['-y'] if opts.noconfirm else [])
+            + [str(f) for f in files])
+        report_installed(app, pkg, output(['dpkg', '-L', pkg.name]).splitlines(), f'sudo apt remove {pkg.name}')
+
+    def next_steps(self, outdir, pkg, opts):
+        if opts.publish:
+            changes = outdir / f'{pkg.name}_{pkg.full_version}_source.changes'
+            if changes.is_file():
+                msg2(f'upload it with: dput ppa:<launchpad-name>/<ppa-name> {shlex.quote(str(changes))}')
+                msg2('create the PPA first at https://launchpad.net/~/+activate-ppa')
+                msg2('other Ubuntu series can get the built package on the PPA\'s "Copy packages" page')
+        elif opts.build and not opts.install:
+            deb = outdir / f'{pkg.name}_{pkg.full_version}_{pkg.arch}.deb'
+            msg2(f'on Debian or Ubuntu, install it with: sudo apt install {shlex.quote(str(deb))}')
+        elif not opts.install:
+            msg2(f'build it with: cd {shlex.quote(str(outdir))} && dpkg-buildpackage -b -us -uc'
+                 '   (needs dpkg-dev and debhelper)')
+
+
+# --------------------------------------------------------------------- rpm
+
+def rpm_escape(text: str) -> str:
+    return text.replace('%', '%%')
+
+
+def rpm_date() -> str:
+    """Today as RPM changelogs want it, in English whatever the locale."""
+    t = time.localtime()
+    days, months = 'Mon Tue Wed Thu Fri Sat Sun'.split(), 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split()
+    return f'{days[t.tm_wday]} {months[t.tm_mon - 1]} {t.tm_mday:02d} {t.tm_year}'
+
+
+def render_spec(app: App, pkg: Package) -> str:
+    local = '%{appname}-%{version}.AppImage'
+    source0 = local
+    if pkg.source_url:
+        url = rpm_escape(pkg.source_url)
+        if app.version == pkg.version:
+            url = re.sub(version_pattern(app.version), lambda _: '%{version}', url)
+        source0 = f'{url}#/{local}'  # download under the local name
+    lines = [f'%global appname {app.name}',
+             '# The AppImage has to stay exactly as it is: no stripping, no debuginfo, and no',
+             '# build-id links, which AppImages built with the same runtime would share.',
+             '%global debug_package %{nil}',
+             '%global __os_install_post %{nil}',
+             '%global _build_id_links none',
+             '',
+             f'Name:           {pkg.name}',
+             f'Version:        {pkg.version}',
+             f'Release:        {pkg.release}%{{?dist}}',
+             f'Summary:        {rpm_escape(pkg.summary)}',
+             f'License:        {pkg.license}']
+    if pkg.homepage:
+        lines.append(f'URL:            {rpm_escape(pkg.homepage)}')
+    lines += [f'Source0:        {source0}', f'Source1:        {app.desktop_id}']
+    if app.icon_file:
+        lines.append(f'Source2:        {app.icon_file}')
+    lines += [f'ExclusiveArch:  {pkg.arch}', 'AutoReqProv:    no']
+    lines += [f'Requires:       {d}' for d in pkg.depends]
+    if pkg.name != app.name and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]*', app.name):
+        lines += ['Provides:       %{appname} = %{version}-%{release}', 'Conflicts:      %{appname}']
+    description = textwrap.wrap(rpm_escape(f'{app.display_name} as an AppImage, installed system-wide '
+                                           'with its desktop entry and icon.'), 72)
+    lines += ['', '%description', *description, '', '%prep', '', '%build', '', '%install',
+              f'install -Dm755 %{{SOURCE0}} %{{buildroot}}{INSTALL_DIR}/%{{appname}}.AppImage',
+              'install -dm755 %{buildroot}%{_bindir}',
+              # rpmbuild warns about absolute symlinks; from /usr/bin this is /opt/appimages.
+              f'ln -s ../..{INSTALL_DIR}/%{{appname}}.AppImage %{{buildroot}}%{{_bindir}}/%{{appname}}',
+              f'install -Dm644 %{{SOURCE1}} %{{buildroot}}%{{_datadir}}/applications/{app.desktop_id}']
+    if app.icon_file:
+        lines.append(f'install -Dm644 %{{SOURCE2}} %{{buildroot}}/{app.icon_dir}/{app.icon_file}')
+    lines += ['', '%files', f'%dir {INSTALL_DIR}', f'{INSTALL_DIR}/%{{appname}}.AppImage',
+              '%{_bindir}/%{appname}', f'%{{_datadir}}/applications/{app.desktop_id}']
+    if app.icon_file:
+        lines.append(f'/{app.icon_dir}/{app.icon_file}')
+    lines += ['', '%changelog',
+              f'* {rpm_date()} {rpm_escape(pkg.maintainer or DEFAULT_MAINTAINER)} - {pkg.full_version}',
+              f'- Package {rpm_escape(one_line(app.appimage.name))}']
+    return '\n'.join(lines) + '\n'
+
+
+def rpmbuild(mode: str, outdir: Path, pkg: Package) -> list[Path]:
+    """Run rpmbuild on the spec in outdir and put the result next to it."""
+    started = time.time()
+    with tempfile.TemporaryDirectory(prefix=f'{PROG}-rpmbuild-') as top:
+        run(['rpmbuild', mode, '--quiet', '--define', f'_topdir {top}', '--define', f'_sourcedir {outdir}',
+             '--define', f'_rpmdir {outdir}', '--define', f'_srcrpmdir {outdir}',
+             '--define', '_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm',
+             str(outdir / f'{pkg.name}.spec')])
+    suffix = '.src.rpm' if mode == '-bs' else f'.{pkg.arch}.rpm'
+    made = [p for p in outdir.glob(f'{pkg.name}-{pkg.version}-{pkg.release}*{suffix}')
+            if p.stat().st_mtime >= started - 1]
+    if not made:
+        raise Fatal('rpmbuild did not produce a package')
+    return made
+
+
+class Rpm(Format):
+    key, noun, channel = 'rpm', '.rpm package', 'Copr'
+    create_label, create_hint, create_args = 'Create .rpm package', 'Fedora, openSUSE', ['--build']
+    publish_label, publish_hint = 'Create Copr upload', 'Fedora'
+
+    def package(self, app, opts):
+        base = opts.pkgname or f'{app.name}-appimage'
+        name = valid_name(re.sub(r'[^A-Za-z0-9._+-]+', '-', base).strip('-.'), r'[A-Za-z0-9][A-Za-z0-9._+-]*')
+        version = valid_version('rpm', app, r'[A-Za-z0-9][A-Za-z0-9._+~]*')
+        arch = ARCHES[app.arch][1]
+        if app.static_runtime:
+            depends = ['fuse3']
+        else:
+            depends = ['libfuse.so.2()(64bit)' if arch in ('x86_64', 'aarch64', 'riscv64') else 'libfuse.so.2']
+        if app.hicolor_icon:
+            depends.append('hicolor-icon-theme')
+        return Package(name, version, opts.pkgrel, arch, depends, f'{app.summary} (AppImage)',
+                       app.homepage, app.license, maintainer=find_maintainer(opts))
+
+    def dir_name(self, pkg, publish):
+        return f'{pkg.name}-copr' if publish else f'{pkg.name}-rpm'
+
+    def requirements(self, opts):
+        needed = ['rpmbuild'] if opts.build or opts.install else []
+        if opts.install:
+            needed += ['sudo', next((t for t in ('dnf', 'zypper', 'yum') if shutil.which(t)), 'dnf')]
+        if opts.publish and opts.url:
+            needed.append('curl')
+        return needed
+
+    def prepare_publish(self, app, pkg, elf, opts):
+        publishing_details(app, pkg, elf, opts, url_required=False)
+        if not opts.maintainer:
+            pkg.maintainer = ask('Maintainer for the RPM changelog ("Name <email>")', pkg.maintainer)
+
+    def write(self, outdir, app, pkg, opts):
+        link_or_copy(app.appimage, outdir / f'{app.name}-{pkg.version}.AppImage')
+        write_app_files(outdir, app)
+        (outdir / f'{pkg.name}.spec').write_text(render_spec(app, pkg))
+
+    def finish_publish(self, outdir, app, pkg, opts):
+        if not shutil.which('rpmbuild'):
+            warn('rpmbuild is missing, so the source RPM was not built')
+            return
+        msg('Building the source RPM for Copr')
+        rpmbuild('-bs', outdir, pkg)
+
+    def build(self, outdir, app, pkg, opts):
+        msg('Building the .rpm package')
+        return rpmbuild('-bb', outdir, pkg)
+
+    def install(self, files, app, pkg, opts):
+        paths, yes = [str(f) for f in files], opts.noconfirm
+        if shutil.which('dnf'):
+            tool, command = 'dnf', ['sudo', 'dnf', 'install'] + (['-y'] if yes else []) + paths
+        elif shutil.which('zypper'):
+            tool, command = 'zypper', (['sudo', 'zypper'] + (['--non-interactive'] if yes else [])
+                                       + ['install', '--allow-unsigned-rpm'] + paths)
+        else:
+            tool, command = 'yum', ['sudo', 'yum', 'install'] + (['-y'] if yes else []) + paths
+        msg(f'Installing with {tool}')
+        run(command)
+        report_installed(app, pkg, output(['rpm', '-ql', pkg.name]).splitlines(), f'sudo {tool} remove {pkg.name}')
+
+    def next_steps(self, outdir, pkg, opts):
+        where = shlex.quote(str(outdir))
+        if opts.publish:
+            srpms = sorted(outdir.glob(f'{pkg.name}-{pkg.version}-{pkg.release}*.src.rpm'),
+                           key=lambda p: p.stat().st_mtime)
+            if srpms:
+                msg2(f'upload it with: copr-cli build <copr-project> {shlex.quote(str(srpms[-1]))}')
+                msg2('create the project first at https://copr.fedorainfracloud.org/ '
+                     'and save your API token in ~/.config/copr')
+            else:
+                msg2(f'make the source RPM with: cd {where} && rpmbuild -bs --define "_sourcedir $PWD" '
+                     f'--define "_srcrpmdir $PWD" {pkg.name}.spec')
+        elif opts.build and not opts.install:
+            msg2('on Fedora or openSUSE, install it with: sudo dnf install <the .rpm file above>')
+        elif not opts.install:
+            msg2(f'build it with: cd {where} && rpmbuild -bb --define "_sourcedir $PWD" '
+                 f'--define "_rpmdir $PWD" {pkg.name}.spec')
+
+
+FORMATS = {f.key: f for f in (Pacman(), Deb(), Rpm())}
+
+
+# --------------------------------------------------------------- publishing
 
 def url_status(url: str) -> tuple[int | None, int | None, str]:
     """HTTP status and Content-Length of the final response, following redirects."""
@@ -889,7 +1511,7 @@ def check_download_url(url: str, size: int) -> None:
         warn(f'the download URL answered HTTP {status}')
     elif length is not None and length != size:
         warn(f'the file at the URL has {length} bytes but the local AppImage has {size}: '
-             'the checksum in the PKGBUILD will not match the download')
+             'the checksum in the package files will not match the download')
     else:
         msg2('the URL serves a file of the same size as the local AppImage')
         return
@@ -919,27 +1541,27 @@ def git_config(key: str, cwd: Path | None = None) -> str:
     return proc.stdout.strip()
 
 
-def aur_details(pkg: Package, appimage: Path, elf: ElfInfo, opts, old_pkgbuild: str) -> None:
-    """Fill in what an AUR package needs: download URL, homepage, license, maintainer."""
+def publishing_details(app: App, pkg: Package, elf: ElfInfo, opts, url_required: bool) -> None:
+    """Fill in what a published package needs: download URL, homepage and license."""
     url = opts.url
-    if not url and INTERACTIVE:
-        print('  The AUR package downloads the AppImage from its upstream URL, e.g.\n'
+    if not url and url_required and INTERACTIVE:
+        print('  The package downloads the AppImage from its upstream URL, e.g.\n'
               '  https://github.com/<owner>/<repo>/releases/download/v1.2.3/App-1.2.3-x86_64.AppImage')
         url = ask('Download URL of this AppImage',
-                  guess_download_url(elf.update_info, pkg.version, appimage.name))
-    if not url:
-        raise Fatal('--aur needs the download URL of the AppImage (--url)')
-    if not re.match(r'https?://\S+$', url):
-        raise Fatal(f'not an http(s) URL: {url}')
-    check_download_url(url, appimage.stat().st_size)
-    pkg.source_url = url
-
-    if not pkg.url:
-        pkg.url = homepage_from_url(url) or ask('Project homepage')
-    if not pkg.url:
-        warn('no homepage: set url= in the PKGBUILD')
+                  guess_download_url(elf.update_info, app.version, app.appimage.name))
+    if not url and url_required:
+        raise Fatal('publishing on the AUR needs the download URL of the AppImage (--url)')
+    if url:
+        if not re.match(r'https?://\S+$', url):
+            raise Fatal(f'not an http(s) URL: {url}')
+        check_download_url(url, app.appimage.stat().st_size)
+        pkg.source_url = url
+    if not pkg.homepage:
+        pkg.homepage = (homepage_from_url(url) if url else '') or ask('Project homepage')
+    if not pkg.homepage:
+        warn('no homepage: add it to the package files if the project has one')
     if not opts.license and pkg.license == UNKNOWN_LICENSE:
-        found = github_license(url)
+        found = github_license(url) if url else ''
         if re.fullmatch(r'(?:A|L)?GPL-\d\.\d', found):
             # GitHub only sees the license text, so it reports the deprecated SPDX
             # id, which means "-only". Projects may still say "or any later version".
@@ -951,119 +1573,153 @@ def aur_details(pkg: Package, appimage: Path, elf: ElfInfo, opts, old_pkgbuild: 
         pkg.license = ask('License of the application (SPDX identifier, e.g. MIT)',
                           found or UNKNOWN_LICENSE)
     if pkg.license == UNKNOWN_LICENSE:
-        warn(f'the license is {UNKNOWN_LICENSE}: set the real one in the PKGBUILD before publishing')
-
-    if opts.maintainer:
-        pkg.maintainers = [f'# Maintainer: {opts.maintainer}']
-    else:
-        pkg.maintainers = [line for line in old_pkgbuild.splitlines()
-                           if re.match(r'#\s*(Maintainer|Contributor):', line)]
-    if not pkg.maintainers:
-        name, email = git_config('user.name'), git_config('user.email')
-        who = f'{name} <{email}>' if name and email else ask('Maintainer ("Name <email>")')
-        if who:
-            pkg.maintainers = [f'# Maintainer: {who}']
+        warn(f'the license is {UNKNOWN_LICENSE}: set the real one in the package files before publishing')
 
 
-def finish_aur_repo(outdir: Path, pkg: Package, old_pkgbuild: str) -> None:
-    files = ['PKGBUILD', '.SRCINFO', '.gitignore', pkg.desktop_id] + ([pkg.icon_file] if pkg.icon_file else [])
-    (outdir / '.gitignore').write_text(
-        '# Track only the package sources, not downloads or build results.\n*\n'
-        + ''.join(f'!{name}\n' for name in files))
-    (outdir / '.SRCINFO').write_text(output(['makepkg', '--printsrcinfo'], cwd=outdir))
+# ------------------------------------------------------------ distro & menus
 
-    new_repo = not (outdir / '.git').exists()
-    if new_repo:
-        run(['git', 'init', '-q', '-b', 'master', outdir])
-        run(['git', '-C', outdir, 'remote', 'add', 'origin', AUR_REMOTE.format(pkg.pkgname)])
-    run(['git', '-C', outdir, 'add', '--', *files])
-    if subprocess.run(['git', '-C', str(outdir), 'diff', '--cached', '--quiet']).returncode == 0:
-        msg2('nothing changed since the last commit')
-        return
-    old = dict(re.findall(r'^(pkgver|pkgrel)=(\S+)', old_pkgbuild, re.M))
-    same_version = (old.get('pkgver'), old.get('pkgrel')) == (pkg.pkgver, pkg.pkgrel)
-    if new_repo:
-        message = f'Initial commit: {pkg.pkgname} {pkg.pkgver}-{pkg.pkgrel}'
-    elif same_version:
-        message = f'Regenerate package files for {pkg.pkgver}-{pkg.pkgrel}'
-        warn('the version did not change: bump --pkgrel so AUR users get the new files')
-    else:
-        message = f'Update to {pkg.pkgver}-{pkg.pkgrel}'
-    if subprocess.run(['git', '-C', str(outdir), 'commit', '-q', '-m', message]).returncode == 0:
-        msg2(f'committed "{message}"')
-    else:
-        warn('git commit failed; the files are staged, commit them yourself')
+def os_release() -> dict[str, str]:
+    for path in ('/etc/os-release', '/usr/lib/os-release'):
+        try:
+            text = Path(path).read_text()
+        except OSError:
+            continue
+        info = {}
+        for line in text.splitlines():
+            key, sep, value = line.partition('=')
+            if sep and re.fullmatch(r'[A-Z_]+', key.strip()):
+                try:
+                    info[key.strip()] = ' '.join(shlex.split(value))
+                except ValueError:
+                    info[key.strip()] = value.strip().strip('"\'')
+        return info
+    return {}
 
 
-def run_namcap(outdir: Path) -> None:
-    if not shutil.which('namcap'):
-        return
-    proc = subprocess.run(['namcap', 'PKGBUILD'], cwd=outdir, capture_output=True, text=True)
-    lines = (proc.stdout + proc.stderr).strip().splitlines()
-    for line in lines:
-        msg2('namcap: ' + line)
-    if not lines:
-        msg2('namcap: no complaints about the PKGBUILD')
+def distro_ids(info: dict) -> list[str]:
+    return [info.get('ID', '').lower(), *info.get('ID_LIKE', '').lower().split()]
 
 
-# -------------------------------------------------------- build & install
+def native_format(info: dict | None = None) -> str | None:
+    """The package format of this system, from os-release or its package manager."""
+    ids = distro_ids(os_release() if info is None else info)
+    families = (('pacman', ('arch',)), ('deb', ('debian', 'ubuntu')),
+                ('rpm', ('fedora', 'rhel', 'centos', 'suse', 'opensuse', 'mageia')))
+    for fmt, names in families:
+        if any(i in names for i in ids):
+            return fmt
+    if info is not None:
+        return None
+    for fmt, tools in (('pacman', ('pacman',)), ('deb', ('apt-get',)), ('rpm', ('dnf', 'zypper', 'yum'))):
+        if any(shutil.which(t) for t in tools):
+            return fmt
+    return None
+
+
+def distro_name(fmt: str, info: dict) -> str:
+    ids = distro_ids(info)
+    if fmt == 'deb':
+        return 'Ubuntu' if 'ubuntu' in ids else 'Debian'
+    if fmt == 'rpm':
+        return 'openSUSE' if any('suse' in i for i in ids) else 'Fedora'
+    return 'Arch'
+
+
+def menu_model(native: str | None, info: dict) -> dict:
+    """The file manager menu: this system's format first, the others after."""
+    def actions(key: str, primary: bool) -> list[dict]:
+        fmt = FORMATS[key]
+
+        def label(text: str, hint: str) -> str:
+            return text if primary else f'{text} ({hint})'
+        items = []
+        if primary:
+            items.append({'id': f'{key}-install', 'label': f'Install system-wide ({fmt.noun})',
+                          'icon': 'system-software-install', 'args': ['--format', key, '--install']})
+        items.append({'id': f'{key}-create', 'label': label(fmt.create_label, fmt.create_hint),
+                      'icon': 'document-new', 'args': ['--format', key, *fmt.create_args]})
+        items.append({'id': f'{key}-publish', 'label': label(fmt.publish_label, fmt.publish_hint) + '…',
+                      'icon': fmt.publish_icon, 'args': ['--format', key, '--publish']})
+        return items
+
+    primary = actions(native, True) if native else []
+    others = [item for key in FORMATS if key != native for item in actions(key, False)]
+    if not primary:
+        primary, others = others, []
+    title = f'AppImage → {distro_name(native, info)} package' if native else 'AppImage → package'
+    return {'title': title, 'others_label': 'Others', 'others_title': 'AppImage → other distros',
+            'primary': primary, 'others': others}
+
+
+def write_dolphin_menus(datadir: Path, bindir: str, model: dict) -> list[Path]:
+    """Dolphin service menus. They cannot nest, so "Others" is a second submenu."""
+    menudir = datadir / 'kio' / 'servicemenus'
+    menudir.mkdir(parents=True, exist_ok=True)
+    command = f'{bindir.rstrip("/")}/{PROG}'
+    written = []
+    for filename, title, actions in ((f'{PROG}.desktop', model['title'], model['primary']),
+                                     (f'{PROG}-others.desktop', model['others_title'], model['others'])):
+        path = menudir / filename
+        if not actions:
+            path.unlink(missing_ok=True)
+            continue
+        lines = ['[Desktop Entry]', 'Type=Service', 'X-KDE-ServiceTypes=KonqPopupMenu/Plugin',
+                 'MimeType=application/vnd.appimage;application/x-iso9660-appimage;',
+                 'X-KDE-Protocols=file', 'X-KDE-Priority=TopLevel', f'X-KDE-Submenu={title}',
+                 'Icon=package-x-generic', f'TryExec={command}',
+                 'Actions=' + ''.join(f'{a["id"]};' for a in actions)]
+        for a in actions:
+            lines += ['', f'[Desktop Action {a["id"]}]', f'Name={a["label"]}', f'Icon={a["icon"]}',
+                      f'Exec="{command}" --terminal {" ".join(a["args"])} %F']
+        path.write_text('\n'.join(lines) + '\n')
+        path.chmod(0o755)  # Dolphin ignores service menus in the home directory unless they are executable
+        written.append(path)
+    return written
+
+
+# --------------------------------------------------------------- per file
 
 def cache_dir() -> Path:
     return Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / PROG
 
 
-def build_package(outdir: Path) -> list[Path]:
-    msg('Building the package with makepkg')
-    # --nodeps: runtime dependencies are irrelevant for repackaging, and
-    # pacman -U installs them from the repositories anyway.
-    run(['makepkg', '--force', '--nodeps', '--clean', '--nosign'], cwd=outdir)
-    listed = output(['makepkg', '--packagelist'], cwd=outdir).splitlines()
-    packages = [Path(p) for p in listed if p and Path(p).is_file()]
-    if not packages:
-        raise Fatal('makepkg did not produce a package')
-    return packages
-
-
-def install_package(packages: list[Path], pkgname: str, noconfirm: bool) -> None:
-    msg('Installing with pacman')
-    cmd = ['sudo', 'pacman', '-U'] + (['--noconfirm'] if noconfirm else []) + [str(p) for p in packages]
-    run(cmd)
-    files = output(['pacman', '-Qlq', pkgname]).splitlines()
-    msg(f'Installed {pkgname}:')
-    for path in files:
-        if not path.endswith('/'):
-            msg2(path)
-    msg2(f'remove it again with: sudo pacman -R {pkgname}')
-
-
-# --------------------------------------------------------------- per file
-
-def choose_output_dir(pkg: Package, appimage: Path, opts) -> tuple[Path, bool]:
+def choose_output_dir(fmt: Format, pkg: Package, appimage: Path, opts) -> tuple[Path, bool]:
     """Return (directory, is_scratch). Scratch directories are ours to delete."""
-    if opts.install and not opts.aur and not opts.outdir:
-        return cache_dir() / 'build' / pkg.pkgname, True
+    if opts.install and not opts.publish and not opts.outdir:
+        return cache_dir() / 'build' / fmt.dir_name(pkg, False), True
     parent = Path(opts.outdir).expanduser().resolve() if opts.outdir else appimage.parent
-    outdir = parent / pkg.pkgname
+    outdir = parent / fmt.dir_name(pkg, opts.publish)
     if outdir.exists() and not outdir.is_dir():
         raise Fatal(f'{outdir} exists and is not a directory')
     if outdir.is_dir() and any(outdir.iterdir()):
-        if opts.aur and (outdir / '.git').exists():
-            msg2(f'updating the git repository in {outdir}')
+        if opts.publish and (fmt.key != 'pacman' or (outdir / '.git').exists()):
+            msg2(f'updating {outdir}')
         elif not (opts.force or confirm(f'{outdir} already exists. Overwrite the generated files in it?')):
             raise Fatal(f'{outdir} already exists (use --force to overwrite it)')
     return outdir, False
 
 
-def describe(pkg: Package) -> None:
-    msg(f'Package {pkg.pkgname} {pkg.pkgver}-{pkg.pkgrel} ({pkg.arch})')
-    msg2(f'version {pkg.version}, from {pkg.version_source}')
-    msg2(f'/usr/bin/{pkg.appname} -> {INSTALL_DIR}/{pkg.appname}.AppImage')
-    msg2(f'/usr/share/applications/{pkg.desktop_id}')
-    if pkg.icon_file:
-        msg2(f'/{pkg.icon_dir}/{pkg.icon_file}')
+def validate_desktop_entry(app: App) -> None:
+    if not shutil.which('desktop-file-validate'):
+        return
+    with tempfile.TemporaryDirectory(prefix=f'{PROG}-') as tmp:
+        path = Path(tmp) / app.desktop_id
+        path.write_text(app.desktop)
+        proc = subprocess.run(['desktop-file-validate', str(path)], capture_output=True, text=True)
+    for line in (proc.stdout + proc.stderr).splitlines():
+        msg2('desktop-file-validate: ' + line.removeprefix(f'{path}: '))
+
+
+def describe(app: App, pkg: Package, fmt: Format) -> None:
+    msg(f'Package {pkg.name} {pkg.full_version} ({pkg.arch}, {fmt.noun})')
+    msg2(f'version {app.version}, from {app.version_source}')
+    msg2(f'/usr/bin/{app.name} -> {INSTALL_DIR}/{app.name}.AppImage')
+    msg2(f'/usr/share/applications/{app.desktop_id}')
+    if app.icon_file:
+        msg2(f'/{app.icon_dir}/{app.icon_file}')
     else:
         warn('no icon found in the AppImage')
-    msg2('depends on ' + ' '.join(pkg.depends))
+    msg2('depends on ' + ', '.join(pkg.depends))
 
 
 def process(arg: str, opts) -> None:
@@ -1077,69 +1733,70 @@ def process(arg: str, opts) -> None:
     if not elf.arch:
         raise Fatal(f'unsupported CPU architecture (ELF machine {elf.machine:#x})')
     with tempfile.TemporaryDirectory(prefix=f'{PROG}-') as tmp:
-        pkg = collect_metadata(appimage, elf, Payload(appimage, elf, Path(tmp)), opts)
-    describe(pkg)
+        app = collect_app(appimage, elf, Payload(appimage, elf, Path(tmp)), opts)
+    fmt = FORMATS[opts.format]
+    pkg = fmt.package(app, opts)
+    describe(app, pkg, fmt)
 
-    outdir, scratch = choose_output_dir(pkg, appimage, opts)
+    outdir, scratch = choose_output_dir(fmt, pkg, appimage, opts)
     old = outdir / 'PKGBUILD'
-    old_pkgbuild = old.read_text(errors='replace') if old.is_file() and not scratch else ''
-    if opts.aur:
-        aur_details(pkg, appimage, elf, opts, old_pkgbuild)
+    pkg.previous = old.read_text(errors='replace') if old.is_file() and not scratch else ''
+    if opts.publish:
+        fmt.prepare_publish(app, pkg, elf, opts)
     try:
         if scratch and outdir.exists():
             shutil.rmtree(outdir)
         outdir.mkdir(parents=True, exist_ok=True)
-        sums = write_package_files(outdir, pkg, appimage)
-        (outdir / 'PKGBUILD').write_text(render_pkgbuild(pkg, sums, appimage.name))
+        fmt.write(outdir, app, pkg, opts)
     except OSError as e:
         raise Fatal(f'cannot write to {outdir}: {e.strerror} (choose another place with --outdir)') from None
-    validate_desktop_file(outdir / pkg.desktop_id)
-
-    if opts.aur:
-        msg('Preparing the AUR git repository')
-        finish_aur_repo(outdir, pkg, old_pkgbuild)
-        run_namcap(outdir)
-    msg(f'PKGBUILD written to {outdir}')
+    validate_desktop_entry(app)
+    if opts.publish:
+        fmt.finish_publish(outdir, app, pkg, opts)
+    msg(f'Package files written to {outdir}')
 
     if opts.build or opts.install:
-        packages = build_package(outdir)
+        packages = fmt.build(outdir, app, pkg, opts)
         for path in packages:
             msg2(f'built {path}')
         if opts.install:
-            install_package(packages, pkg.pkgname, opts.noconfirm)
+            fmt.install(packages, app, pkg, opts)
             if scratch and not opts.keep:
                 shutil.rmtree(outdir, ignore_errors=True)
-    elif opts.aur:
-        msg2(f'test it with: cd {shlex.quote(str(outdir))} && makepkg -si')
-        msg2(f'publish it with: cd {shlex.quote(str(outdir))} && git push -u origin master')
-    else:
-        msg2(f'build and install it with: cd {shlex.quote(str(outdir))} && makepkg -si')
+    fmt.next_steps(outdir, pkg, opts)
 
 
 # -------------------------------------------------------- terminal & main
 
-TERMINALS = (
-    ('xdg-terminal-exec', ()),
-    ('konsole', ('-e',)),
-    ('gnome-terminal', ('--',)),
-    ('xfce4-terminal', ('-x',)),
-    ('mate-terminal', ('-x',)),
-    ('alacritty', ('-e',)),
-    ('kitty', ()),
-    ('foot', ()),
-    ('wezterm', ('start', '--')),
-    ('xterm', ('-e',)),
-)
+TERMINALS = {
+    'xdg-terminal-exec': (),
+    'konsole': ('-e',),
+    'ptyxis': ('--new-window', '--'),
+    'gnome-terminal': ('--',),
+    'kgx': ('--',),
+    'xfce4-terminal': ('-x',),
+    'mate-terminal': ('-x',),
+    'alacritty': ('-e',),
+    'kitty': (),
+    'foot': (),
+    'wezterm': ('start', '--'),
+    'xterm': ('-e',),
+}
+# The terminals that come with a desktop, tried before the others there.
+DESKTOP_TERMINALS = {'KDE': ('konsole',), 'GNOME': ('ptyxis', 'gnome-terminal', 'kgx'),
+                     'XFCE': ('xfce4-terminal',), 'MATE': ('mate-terminal',), 'X-CINNAMON': ('gnome-terminal',)}
 
 
 def find_terminal() -> list[str] | None:
     custom = os.environ.get('APPIMAGE2PKG_TERMINAL', '').strip()
     if custom:
         return shlex.split(custom)
-    for name, args in TERMINALS:
+    desktops = os.environ.get('XDG_CURRENT_DESKTOP', '').upper().split(':')
+    preferred = [name for desktop in desktops for name in DESKTOP_TERMINALS.get(desktop, ())]
+    for name in dict.fromkeys(['xdg-terminal-exec', *preferred, *TERMINALS]):
         path = shutil.which(name)
         if path:
-            return [path, *args]
+            return [path, *TERMINALS[name]]
     return None
 
 
@@ -1158,68 +1815,105 @@ def relaunch_in_terminal(argv: list[str]) -> int:
     return 0
 
 
+def resolve_format(opts) -> None:
+    """Apply --aur, --ppa and --copr, and default to this system's format."""
+    shortcuts = [(flag, fmt) for flag, fmt in (('aur', 'pacman'), ('ppa', 'deb'), ('copr', 'rpm'))
+                 if getattr(opts, flag)]
+    if len(shortcuts) > 1:
+        raise Fatal('choose one of --aur, --ppa and --copr')
+    for flag, fmt in shortcuts:
+        if opts.format and opts.format != fmt:
+            raise Fatal(f'--{flag} makes a {FORMATS[fmt].noun}, not a {FORMATS[opts.format].noun}')
+        opts.format, opts.publish = fmt, True
+    native = native_format()
+    if not opts.format:
+        if not native:
+            raise Fatal("cannot tell this system's package format; pass --format pacman, deb or rpm")
+        opts.format = native
+    if opts.install and native and opts.format != native:
+        raise Fatal(f'this system installs {FORMATS[native].noun}s, so a {FORMATS[opts.format].noun} '
+                    'can only be built here (use --build instead of --install)')
+
+
 def check_requirements(opts) -> None:
-    needed = []
-    if opts.build or opts.install or opts.aur:
-        needed.append('makepkg')
-        if os.geteuid() == 0:
-            raise Fatal('makepkg refuses to run as root; run this as your normal user')
-    if opts.aur:
-        needed += ['git', 'curl']
-    if opts.install:
-        needed += ['sudo', 'pacman']
-    missing = [tool for tool in needed if not shutil.which(tool)]
+    fmt = FORMATS[opts.format]
+    if fmt.key == 'pacman' and (opts.build or opts.install or opts.publish) and os.geteuid() == 0:
+        raise Fatal('makepkg refuses to run as root; run this as your normal user')
+    missing = [tool for tool in dict.fromkeys(fmt.requirements(opts)) if not shutil.which(tool)]
+    if 'rpmbuild' in missing:
+        warn('rpmbuild comes in the package rpm-build (Fedora), rpm-tools (Arch) or rpm (Debian, Ubuntu)')
     if missing:
         raise Fatal('missing required programs: ' + ', '.join(missing))
     if not shutil.which('unsquashfs'):
         warn('unsquashfs (package squashfs-tools) is missing, so AppImages have to be run to unpack them')
     if not re.fullmatch(r'[1-9][0-9]*(\.[0-9]+)?', opts.pkgrel):
-        raise Fatal(f'invalid pkgrel: {opts.pkgrel}')
+        raise Fatal(f'invalid package release: {opts.pkgrel}')
 
 
 def parse_args(argv: list[str]):
+    native = native_format()
     p = argparse.ArgumentParser(
         prog=PROG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description='Package an AppImage for pacman: install it system-wide with its desktop '
-                    'entry and icon, or prepare an AUR repository for it.',
+        description='Package an AppImage for pacman, dpkg or rpm: install it system-wide with its '
+                    'desktop entry and icon, or prepare it for the AUR, a Launchpad PPA or Copr.',
         epilog=f'''what gets installed:
   {INSTALL_DIR}/<name>.AppImage, /usr/bin/<name>, the desktop entry from the AppImage
   (Exec/Icon rewritten) and its best icon.
 
+this system's format: {native or 'unknown'}
+
 examples:
-  {PROG} App-1.2.3-x86_64.AppImage          write ./<name>-appimage/PKGBUILD next to it
-  {PROG} -i App-1.2.3-x86_64.AppImage       build and install the package
-  {PROG} -a -u https://example.org/App-1.2.3-x86_64.AppImage -o ~/aur App-1.2.3-x86_64.AppImage''')
-    p.add_argument('appimages', nargs='+', metavar='APPIMAGE', help='AppImage file(s) to package')
+  {PROG} App-1.2.3-x86_64.AppImage                write the package files next to it
+  {PROG} -i App-1.2.3-x86_64.AppImage             build and install the package
+  {PROG} --format deb -b App-1.2.3-x86_64.AppImage   build a .deb, whatever the system
+  {PROG} --aur -u https://example.org/App-1.2.3-x86_64.AppImage App-1.2.3-x86_64.AppImage
+  {PROG} --ppa --series noble App-1.2.3-x86_64.AppImage''')
+    p.add_argument('appimages', nargs='*', metavar='APPIMAGE', help='AppImage file(s) to package')
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('-i', '--install', action='store_true',
-                      help='build the package and install it with pacman (uses sudo)')
-    mode.add_argument('-b', '--build', action='store_true', help='build the package, do not install it')
-    p.add_argument('-a', '--aur', action='store_true',
-                   help='create an AUR-ready git repository; the PKGBUILD downloads the AppImage from --url')
+                      help="build the package and install it (this system's format only; uses sudo)")
+    mode.add_argument('-b', '--build', action='store_true', help='build the package file, do not install it')
+    p.add_argument('-p', '--publish', action='store_true',
+                   help='prepare the package for publishing: an AUR git repository (pacman), a Launchpad '
+                        'PPA source package (deb) or a source RPM for Copr (rpm)')
+    p.add_argument('--format', choices=list(FORMATS),
+                   help=f"package format (default: this system's, {native or 'unknown here'})")
+    p.add_argument('-a', '--aur', action='store_true', help='same as --format pacman --publish')
+    p.add_argument('--ppa', action='store_true', help='same as --format deb --publish')
+    p.add_argument('--copr', action='store_true', help='same as --format rpm --publish')
     p.add_argument('-o', '--outdir', metavar='DIR',
-                   help='create the <pkgname>/ directory in DIR (default: next to the AppImage; '
+                   help='create the package directory in DIR (default: next to the AppImage; '
                         'with --install alone a temporary build directory is used)')
-    p.add_argument('-u', '--url', help='download URL of the AppImage (for --aur)')
+    p.add_argument('-u', '--url', help='download URL of the AppImage (required for --aur)')
+    p.add_argument('--series', help="Ubuntu series to upload to with --ppa (default: this system's)")
     p.add_argument('--name', help='application name: command in /usr/bin and file name in /opt/appimages')
     p.add_argument('--pkgname', help='package name (default: <name>-appimage)')
-    p.add_argument('--pkgver', help='package version (default: detected from the AppImage)')
-    p.add_argument('--pkgrel', default='1', help='package release (default: 1)')
+    p.add_argument('--pkgver', help='version (default: detected from the AppImage)')
+    p.add_argument('--pkgrel', default='1', help='package release, or Debian revision (default: 1)')
     p.add_argument('--desc', help='package description')
-    p.add_argument('--homepage', help='project homepage (url= in the PKGBUILD)')
+    p.add_argument('--homepage', help='project homepage')
     p.add_argument('--license', help='license as an SPDX identifier, e.g. MIT')
-    p.add_argument('--maintainer', help='"Name <email>" for the AUR PKGBUILD (default: from git config)')
+    p.add_argument('--maintainer', help='"Name <email>" (default: DEBFULLNAME and DEBEMAIL, or git config)')
     p.add_argument('-f', '--force', action='store_true', help='overwrite files in an existing output directory')
     p.add_argument('--keep', action='store_true', help='keep the temporary build directory of --install')
     p.add_argument('--noconfirm', action='store_true',
-                   help='never ask questions; also passed to pacman')
+                   help='never ask questions; also passed to the package manager')
     p.add_argument('--terminal', action='store_true',
                    help='open a terminal window to run in, unless already in one (for file manager menus)')
+    p.add_argument('--menu-json', action='store_true',
+                   help="print the file manager menu for this system's format as JSON")
+    p.add_argument('--write-menus', metavar='DATADIR',
+                   help='write the Dolphin menus to DATADIR/kio/servicemenus (with --format for another '
+                        "system's format)")
+    p.add_argument('--bindir', default='/usr/bin', help='where the command is installed, for --write-menus')
     p.add_argument('--pause', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--cwd', help=argparse.SUPPRESS)
     p.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
-    return p.parse_args(argv)
+    opts = p.parse_args(argv)
+    if not opts.appimages and not (opts.menu_json or opts.write_menus):
+        p.error('the following arguments are required: APPIMAGE')
+    return opts
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1228,12 +1922,22 @@ def main(argv: list[str] | None = None) -> int:
     opts = parse_args(argv)
     if opts.cwd:
         os.chdir(opts.cwd)
+    if opts.menu_json or opts.write_menus:
+        info = os_release()
+        model = menu_model(opts.format or native_format(), info)
+        if opts.menu_json:
+            print(json.dumps(model, ensure_ascii=False, indent=2))
+        if opts.write_menus:
+            for path in write_dolphin_menus(Path(opts.write_menus), opts.bindir, model):
+                print(path)
+        return 0
     if opts.terminal and not (sys.stdin.isatty() and sys.stdout.isatty()):
         return relaunch_in_terminal(argv)
     INTERACTIVE = sys.stdin.isatty() and not opts.noconfirm
 
     failed = []
     try:
+        resolve_format(opts)
         check_requirements(opts)
         for arg in opts.appimages:
             try:
